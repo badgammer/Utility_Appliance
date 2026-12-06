@@ -1,0 +1,9 @@
+{# Sub-navigation shared by every Certificates page. Callers set `active_tab` before including. #}
+<nav class="subnav">
+  <a href="{{ url_for('.overview') }}" class="{{ 'active' if active_tab == 'overview' }}">Overview</a>
+  <a href="{{ url_for('.domains_list') }}" class="{{ 'active' if active_tab == 'domains' }}">Domains</a>
+  <a href="{{ url_for('.dns_providers_list') }}" class="{{ 'active' if active_tab == 'dns_providers' }}">DNS Providers</a>
+  <a href="{{ url_for('.deploy_providers_list') }}" class="{{ 'active' if active_tab == 'deploy_providers' }}">Deploy Targets</a>
+  <a href="{{ url_for('.settings_page') }}" class="{{ 'active' if active_tab == 'settings' }}">Settings</a>
+  <a href="{{ url_for('logs', source='pa-acme') }}">Log</a>
+</nav>

@@ -1,0 +1,75 @@
+# Email alerting
+
+One email sender serves the whole appliance. It is configured on the **Notifications** page
+(stored in `/etc/uapp/core.yaml`, mode 0600) and nothing is sent until you turn it on there. Each
+**enabled** plugin lists the alerts it can raise on that page; alerts are named `<plugin-id>.<event>`.
+
+Alerts never block the work that raised them: a mail problem is written to the log and the renewal,
+deploy or probe carries on.
+
+## Delivery methods
+
+| Method | Use it when |
+|---|---|
+| **Microsoft 365 (OAuth 2.0 via Microsoft Graph)** | The sender is a Microsoft 365 mailbox. No user sign-in, no redirect URI, no token refresh: an app registration with a client secret (client-credentials flow). |
+| **SMTP** | Any other mail server or internal relay. STARTTLS (587), SSL/TLS (465) or none (25), optional login. |
+
+Why Graph instead of SMTP for Microsoft 365: Exchange Online is retiring Basic authentication for SMTP AUTH
+(see Microsoft's current Exchange Online deprecation notices for the dates). Graph with OAuth is unaffected.
+
+### Microsoft 365 setup (about 10 minutes)
+
+1. Entra admin center > **App registrations > New registration** (single tenant, no redirect URI).
+2. Copy the **Directory (tenant) ID** and **Application (client) ID** into the Notifications page.
+3. **Certificates & secrets > New client secret**. Paste the secret **Value** (not the Secret ID). Note its expiry date:
+   when it expires, alerts stop until you paste a new one.
+4. Choose the sender mailbox, for example `alerts@yourdomain.com`. A shared mailbox works and needs no license. Enter it as "Send as".
+5. Authorize the app to send **as that one mailbox**. The Graph `Mail.Send` *application* permission lets an app send as
+   **any** mailbox in the tenant, so do not grant it tenant-wide unless this is a lab. Use Exchange Online
+   **RBAC for Applications**: `New-ServicePrincipal` for the app, a `New-ManagementScope` that matches only the alert
+   mailbox, then `New-ManagementRoleAssignment` with the *Application Mail.Send* role, and verify with
+   `Test-ServicePrincipalAuthorization`. Do not also leave an unscoped Mail.Send grant in Entra ID: the two add together.
+   *Lab shortcut:* Entra **API permissions > Add a permission > Microsoft Graph > Application permissions > Mail.Send**, then **Grant admin consent**.
+6. On the page click **Test connection** (checks the app can sign in), then **Send test email** (proves the mailbox can send).
+
+The test buttons use what is currently typed in the form, so you can test before saving. After a successful
+*Test connection* the page may say no tenant-wide Mail.Send grant was found; that is expected for the scoped setup.
+
+## Rate limiting
+
+Each event has a minimum interval between repeats of the same alert for the same subject (for example one
+`pa-acme.renewal_failed` email per domain every 6 hours). State is kept in `/var/lib/uapp/notification-state.json`.
+
+## Command line
+
+```
+uappctl notify test
+uappctl notify event <plugin-id>.<event> --key <subject> --detail "text"     # always exits 0
+```
+
+## pa-acme alerts
+
+| Alert | When it fires | Default |
+|---|---|---|
+| `pa-acme.cert_expiring` | Daily scan (07:30): a certificate is within `alerts.expiry_warn_days` (default 14) of expiry, or expired. One digest; repeats every 3 days, daily once 3 days or less remain. Only certificates matching a configured domain are reported. | on |
+| `pa-acme.dns_failure` | A DNS-01 TXT record could not be added or removed (once per domain per 6 h) | on |
+| `pa-acme.renewal_failed` | certbot failed for a domain; the email includes the tail of certbot's output (once per domain per 6 h) | on |
+| `pa-acme.deploy_failed` | One or more deploy targets rejected the certificate; lists failing and succeeding targets (once per domain per 6 h) | on |
+| `pa-acme.renewal_success` | certbot issued or renewed a certificate (not for "not due yet", not for a Redeploy) | off |
+| `pa-acme.deploy_success` | Every deploy target for a domain succeeded (also for a Redeploy) | off |
+
+One failed DNS challenge normally produces two emails (`dns_failure` with the provider's exact error, then `renewal_failed`
+when certbot gives up); untick whichever you find redundant.
+
+Run the scan by hand without sending anything: `sudo -u uapp uappctl run pa-acme check-expiry --dry-run`.
+
+## Troubleshooting
+
+| Message | Meaning |
+|---|---|
+| Microsoft sign-in rejected the app credentials: AADSTS7000215 ... | Wrong or expired client secret, or you pasted the Secret ID instead of the Value. |
+| Microsoft Graph sendMail failed (HTTP 403) | The app may not send as that mailbox: scope/consent missing, or the mailbox is outside the RBAC scope. |
+| ... (HTTP 404) ... mailbox ... was not found | The "Send as" address is not a real mailbox. |
+| SMTP login rejected | Bad username/password, or that account may not use SMTP AUTH. |
+| Could not connect to SMTP server ... certificate verify failed | Untrusted certificate: fix it, or untick "Verify the server's TLS certificate" for an internal relay. |
+| Nothing arrives, no error | Check recipients and the spam folder, then the appliance log (Logs page) for `notifications` lines. |

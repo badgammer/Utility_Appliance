@@ -1,0 +1,70 @@
+{% extends "base.html" %}
+{% block title %}Domains{% endblock %}
+{% block content %}
+<h1>Domains</h1>
+{% set active_tab = "domains" %}
+{% include "pa_acme/_subnav.html" %}
+<p class="subtitle">Each entry maps a certificate to a DNS provider and one or more deploy targets (PAN-OS firewalls, IIS servers, etc.), each with its own type-specific settings.</p>
+{% if any_renewal_in_progress %}
+  <div class="flash flash-success">A renewal or redeploy is currently running. See the <a href="{{ url_for('logs', source='pa-acme') }}">log</a> for progress.</div>
+{% endif %}
+<p><a class="btn" href="{{ url_for('.domain_new') }}">+ Add domain</a></p>
+<table>
+  <thead><tr><th>Domain</th><th>DNS Provider</th><th>Deploy targets</th><th>Cert expiry</th><th></th></tr></thead>
+  <tbody>
+  {% for row in rows %}
+    <tr>
+      <td class="mono">
+        {{ row.entry.name }}
+        {% if row.additional_names_display %}
+          <div class="helptext">
+            +
+            {% for an in row.additional_names_display %}
+              {{ an.name }}{% if an.override %} <span class="badge" title="Uses a different DNS provider than the primary">via {{ an.override }}</span>{% endif %}{% if not loop.last %}, {% endif %}
+            {% endfor %}
+          </div>
+        {% endif %}
+      </td>
+      <td><span class="badge">{{ row.entry.dns_provider }}</span></td>
+      <td>
+        {% for t in row.deploy_targets_display %}
+          <div>{{ t.target }} <span class="badge" title="Deploy target type">{{ t.type }}</span> &rarr; {{ t.summary }}</div>
+        {% endfor %}
+      </td>
+      <td>{{ row.cert_expiry or "not yet issued" }}</td>
+      <td class="actions">
+        {% if row.renewal_in_progress %}
+          <span class="badge" style="border-color:#d8a531;color:#d8a531;">Renewing&hellip;</span>
+        {% elif row.redeploy_in_progress %}
+          <span class="badge" style="border-color:#d8a531;color:#d8a531;">Redeploying&hellip;</span>
+        {% else %}
+          <form class="inline" method="post" action="{{ url_for('.domain_renew', name=row.entry.name) }}" title="Renew just this domain now">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <button type="submit" class="btn btn-secondary btn-small">Renew now</button>
+          </form>
+          {% if row.has_cert %}
+            <form class="inline" method="post" action="{{ url_for('.domain_redeploy', name=row.entry.name) }}"
+                  title="Re-import and commit the EXISTING certificate to its firewall target(s) -- no new ACME issuance"
+                  onsubmit="return confirm('Redeploy the existing certificate for {{ row.entry.name }} to its firewall target(s)? This re-imports it and commits -- no new certificate is issued.');">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+              <button type="submit" class="btn btn-secondary btn-small">Redeploy to firewall</button>
+            </form>
+          {% endif %}
+        {% endif %}
+        {% if row.has_cert %}
+          <a href="{{ url_for('.domain_download', name=row.entry.name) }}" class="btn btn-secondary btn-small"
+             title="Download fullchain/cert/chain/privkey as a zip">Download cert</a>
+        {% endif %}
+        <a href="{{ url_for('.domain_edit', name=row.entry.name) }}" class="btn btn-secondary btn-small">Edit</a>
+        <form class="inline" method="post" action="{{ url_for('.domain_delete', name=row.entry.name) }}" onsubmit="return confirm('Delete domain {{ row.entry.name }}?');">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+          <button type="submit" class="btn btn-danger btn-small">Delete</button>
+        </form>
+      </td>
+    </tr>
+  {% else %}
+    <tr><td colspan="5" class="muted">No domains configured yet.</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endblock %}

@@ -1,0 +1,47 @@
+{% extends "base.html" %}
+{% block title %}Plugins{% endblock %}
+{% block content %}
+<h1>Plugins</h1>
+<p class="subtitle">Plugins are enabled and disabled from the appliance console (they install packages and system services, which needs root).</p>
+
+{% for pkg, probs in problems.items() %}
+<div class="flash flash-error">Plugin package <strong>{{ pkg }}</strong> was skipped: {{ probs|join('; ') }}</div>
+{% endfor %}
+
+<table>
+  <tr><th>Plugin</th><th>Status</th><th>Details</th></tr>
+  {% for r in rows %}
+  <tr>
+    <td>
+      <strong>{{ r.m.name }}</strong><br>
+      <span class="mono muted">{{ r.m.id }} {{ r.m.version }}</span>
+    </td>
+    <td>
+      {% if r.load_error %}<span class="badge badge-err">failed to load</span>
+      {% elif r.enabled %}<span class="badge badge-ok">enabled</span>
+      {% else %}<span class="badge">available</span>{% endif %}
+      {% if r.enabled and r.health %}
+        <br>
+        {% if r.health.status == 'ok' %}<span class="muted">healthy</span>
+        {% elif r.health.status == 'warn' %}<span class="badge badge-warn">attention</span>
+        {% elif r.health.status == 'fail' %}<span class="badge badge-err">problem</span>
+        {% else %}<span class="muted">health unknown</span>{% endif %}
+      {% endif %}
+    </td>
+    <td>
+      <div>{{ r.m.description }}</div>
+      {% if r.load_error %}<div class="helptext">{{ r.load_error }}</div>{% endif %}
+      {% if r.enabled and r.health and r.health.detail %}<div class="helptext">{{ r.health.detail }}</div>{% endif %}
+      {% if r.tasks %}<div class="helptext">Scheduled: {{ r.tasks|join(', ') }}</div>{% endif %}
+      {% if r.m.ports %}<div class="helptext">Opens: {{ r.m.ports|join(', ') }}</div>{% endif %}
+      {% if r.enabled and r.m.version != r.installed_version %}
+        <div class="helptext">Installed {{ r.installed_version }}, code is {{ r.m.version }}: run <span class="mono">sudo uappctl plugin upgrade {{ r.m.id }}</span></div>
+      {% endif %}
+      <div class="helptext mono">
+        {% if r.enabled %}sudo uappctl plugin disable {{ r.m.id }}{% else %}sudo uappctl plugin enable {{ r.m.id }}{% endif %}
+      </div>
+    </td>
+  </tr>
+  {% endfor %}
+</table>
+{% endblock %}

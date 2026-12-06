@@ -1,0 +1,488 @@
+"""
+Plugin discovery, state and lifecycle.
+
+A plugin is a package under uapp/plugins/<package>/ containing manifest.yaml. The manifest is the
+single source of truth the core reads: what the plugin needs installed, which web blueprint and
+dashboard widget it offers, which alert events it can raise, which commands it exposes and which of
+those run on a schedule, and which firewall ports it needs. See docs/PLUGINS.md for the full schema.
+
+Enabled state lives in /etc/uapp/plugins.yaml. The web process registers blueprints only for enabled
+plugins, so a disabled plugin's code is never imported by the web UI.
+"""
+import datetime
+import importlib
+import logging
+import os
+import re
+import subprocess
+from dataclasses import dataclass, field
+
+import yaml
+
+from uapp import PLUGIN_API_VERSION
+from uapp.core import paths, system, yamlstore
+from uapp.core.context import PluginContext
+from uapp.core.plugin import BasePlugin
+
+log = logging.getLogger("uapp.plugin_manager")
+
+ID_RE = re.compile(r"^[a-z][a-z0-9-]{1,38}[a-z0-9]$")
+PORT_RE = re.compile(r"^\d{1,5}/(tcp|udp)$")
+UNIT_PREFIX = "uapp-plugin-"
+WEB_UNIT = "uapp-web.service"
+
+
+class PluginError(Exception):
+    """Message is safe to show an operator."""
+
+
+@dataclass
+class Manifest:
+    id: str
+    name: str
+    version: str
+    api_version: int
+    description: str
+    package: str                      # importable package, e.g. uapp.plugins.pa_acme
+    directory: str
+    raw: dict = field(default_factory=dict)
+
+    @property
+    def events(self) -> dict:
+        return self.raw.get("events") or {}
+
+    @property
+    def requires(self) -> dict:
+        return self.raw.get("requires") or {}
+
+    @property
+    def ports(self) -> list:
+        return list(self.raw.get("ports") or [])
+
+    @property
+    def commands(self) -> dict:
+        return self.raw.get("commands") or {}
+
+    @property
+    def tasks(self) -> list:
+        return list(self.raw.get("tasks") or [])
+
+    @property
+    def nav(self) -> dict:
+        return self.raw.get("nav") or {}
+
+
+# ------------------------------------------------------------------ discovery
+
+def plugins_root() -> str:
+    return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "plugins")
+
+
+def plugin_dirs() -> list:
+    """Built-in plugin directory first, then any in UAPP_PLUGIN_PATH (os.pathsep separated).
+
+    Site-local plugins in UAPP_PLUGIN_PATH run with the same privileges as the appliance itself, so
+    that path must be root-owned and not writable by the service account. Extra directories are
+    added to the uapp.plugins package path so their plugins import as uapp.plugins.<package>.
+    """
+    import uapp.plugins as pkg
+    dirs = [plugins_root()]
+    for d in os.environ.get("UAPP_PLUGIN_PATH", "").split(os.pathsep):
+        d = os.path.abspath(d) if d else ""
+        if d and os.path.isdir(d) and d not in dirs:
+            dirs.append(d)
+    for d in dirs:
+        if d not in pkg.__path__:
+            pkg.__path__.append(d)
+    return dirs
+
+
+def _validate(raw: dict, directory: str) -> list:
+    problems = []
+    for key in ("id", "name", "version", "api_version"):
+        if key not in raw:
+            problems.append(f"missing '{key}'")
+    if "id" in raw and not ID_RE.match(str(raw["id"])):
+        problems.append("id must be lowercase letters, digits and hyphens (3-40 chars)")
+    for p in raw.get("ports") or []:
+        if not PORT_RE.match(str(p)):
+            problems.append(f"port '{p}' must look like 25/tcp")
+    cmds = raw.get("commands") or {}
+    for name, spec in cmds.items():
+        if not isinstance(spec, dict) or not (("entry" in spec) ^ ("exec" in spec)):
+            problems.append(f"command '{name}' needs exactly one of entry/exec")
+        elif "exec" in spec:
+            target = os.path.normpath(os.path.join(directory, spec["exec"]))
+            if not target.startswith(os.path.abspath(directory) + os.sep):
+                problems.append(f"command '{name}' exec path escapes the plugin directory")
+    for t in raw.get("tasks") or []:
+        if t.get("command") not in cmds:
+            problems.append(f"task references unknown command '{t.get('command')}'")
+        if not t.get("schedule"):
+            problems.append("task needs a schedule (systemd OnCalendar value)")
+    return problems
+
+
+_PROBLEMS = {}
+
+
+def discover() -> dict:
+    """{plugin_id: Manifest} for every valid manifest. Invalid ones are skipped and listed in problems()."""
+    found = {}
+    _PROBLEMS.clear()
+    entries = []
+    seen_pkgs = set()
+    for root in plugin_dirs():
+        for pkg in sorted(os.listdir(root)):
+            if pkg not in seen_pkgs and os.path.isfile(os.path.join(root, pkg, "manifest.yaml")):
+                seen_pkgs.add(pkg)
+                entries.append((pkg, os.path.join(root, pkg)))
+    for pkg, d in entries:
+        mf = os.path.join(d, "manifest.yaml")
+        try:
+            with open(mf) as f:
+                raw = yaml.safe_load(f) or {}
+        except (OSError, yaml.YAMLError) as exc:
+            _PROBLEMS[pkg] = [f"cannot read manifest: {exc}"]
+            continue
+        probs = _validate(raw, d)
+        if probs:
+            _PROBLEMS[pkg] = probs
+            log.warning("Skipping plugin '%s': %s", pkg, "; ".join(probs))
+            continue
+        m = Manifest(
+            id=str(raw["id"]), name=str(raw["name"]), version=str(raw["version"]),
+            api_version=int(raw["api_version"]), description=str(raw.get("description", "")),
+            package=f"uapp.plugins.{pkg}", directory=d, raw=raw,
+        )
+        if m.id in found:
+            _PROBLEMS[pkg] = [f"duplicate plugin id '{m.id}'"]
+            continue
+        found[m.id] = m
+    return found
+
+
+def problems() -> dict:
+    return dict(_PROBLEMS)
+
+
+def get(plugin_id: str) -> Manifest:
+    m = discover().get(plugin_id)
+    if m is None:
+        known = ", ".join(sorted(discover())) or "none"
+        raise PluginError(f"Unknown plugin '{plugin_id}'. Available: {known}.")
+    return m
+
+
+# ------------------------------------------------------------------ state
+
+def load_state() -> dict:
+    data = yamlstore.load(paths.plugin_state_file(), {"enabled": {}})
+    data.setdefault("enabled", {})
+    return data
+
+
+def save_state(data: dict) -> None:
+    yamlstore.save(paths.plugin_state_file(), data, backup=False)
+
+
+def enabled_ids() -> list:
+    return sorted(i for i in load_state()["enabled"] if i in discover())
+
+
+def is_enabled(plugin_id: str) -> bool:
+    return plugin_id in load_state()["enabled"]
+
+
+# ------------------------------------------------------------------ loading code
+
+def resolve(manifest: Manifest, ref: str):
+    """'.web:bp' (relative to the plugin package) or 'pkg.mod:attr' -> the object."""
+    mod_name, _, attr = ref.partition(":")
+    if mod_name.startswith("."):
+        mod_name = manifest.package + mod_name
+    mod = importlib.import_module(mod_name)
+    return getattr(mod, attr) if attr else mod
+
+
+def instance(manifest: Manifest) -> BasePlugin:
+    ref = manifest.raw.get("plugin")
+    if ref:
+        return resolve(manifest, ref)()
+    try:
+        return importlib.import_module(manifest.package + ".plugin").Plugin()
+    except ModuleNotFoundError as exc:
+        if exc.name == manifest.package + ".plugin":
+            return BasePlugin()
+        raise
+
+
+def context(manifest_or_id) -> PluginContext:
+    m = manifest_or_id if isinstance(manifest_or_id, Manifest) else get(manifest_or_id)
+    return PluginContext(m)
+
+
+def safe_health(manifest: Manifest) -> dict:
+    try:
+        return instance(manifest).health(context(manifest)) or {"status": "unknown", "detail": ""}
+    except Exception as exc:  # noqa: BLE001 - a broken plugin must not break the plugins page
+        return {"status": "fail", "detail": f"Health check raised {type(exc).__name__}: {exc}"}
+
+
+# ------------------------------------------------------------------ commands and tasks
+
+def run_command(plugin_id: str, command: str, argv: list = None) -> int:
+    """Run one of the plugin's manifest commands in this process (entry) or as a child (exec)."""
+    m = get(plugin_id)
+    spec = m.commands.get(command)
+    if spec is None:
+        raise PluginError(f"Plugin '{plugin_id}' has no command '{command}'. "
+                          f"Available: {', '.join(sorted(m.commands)) or 'none'}.")
+    ctx = context(m)
+    argv = list(argv or [])
+    if "entry" in spec:
+        rc = resolve(m, spec["entry"])(ctx, argv)
+        return int(rc or 0)
+    script = os.path.join(m.directory, spec["exec"])
+    env = dict(os.environ, UAPP_PLUGIN_ID=m.id, UAPP_HOME=paths.home())
+    return subprocess.run(["/bin/bash", script, *argv], env=env).returncode
+
+
+def _unit_base(plugin_id: str, command: str) -> str:
+    return f"{UNIT_PREFIX}{plugin_id}-{command}"
+
+
+def render_task_units(m: Manifest, task: dict) -> tuple:
+    """(unit_base_name, service_unit_text, timer_unit_text) for one scheduled command."""
+    cmd = task["command"]
+    base = _unit_base(m.id, cmd)
+    service = f"""[Unit]
+Description=Utility appliance plugin {m.id}: {cmd}
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User={system.service_user()}
+Group={system.service_user()}
+Environment=PYTHONPATH={paths.home()}
+Environment=UAPP_HOME={paths.home()}
+ExecStart={system.venv_python()} -m uapp run {m.id} {cmd}
+ProtectSystem=strict
+ReadWritePaths={paths.etc()} {paths.var()} {paths.log_dir()} {paths.run()}
+NoNewPrivileges=true
+PrivateTmp=true
+"""
+    delay = int(task.get("random_delay", 0) or 0)
+    timer_lines = [f"OnCalendar={task['schedule']}"]
+    if delay:
+        timer_lines.append(f"RandomizedDelaySec={delay}")
+    timer_lines.append("Persistent=true")
+    timer = (f"[Unit]\nDescription=Utility appliance plugin {m.id}: schedule for {cmd}\n\n"
+             "[Timer]\n" + "\n".join(timer_lines) + "\n\n[Install]\nWantedBy=timers.target\n")
+    return base, service, timer
+
+
+# ------------------------------------------------------------------ lifecycle
+
+def _now() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _port_claims(exclude: str = None) -> dict:
+    """{port: [plugin ids]} for enabled plugins, optionally excluding one."""
+    claims = {}
+    found = discover()
+    for pid in load_state()["enabled"]:
+        if pid == exclude or pid not in found:
+            continue
+        for p in found[pid].ports:
+            claims.setdefault(p, []).append(pid)
+    return claims
+
+
+def _restart_web() -> None:
+    if system.unit_active(WEB_UNIT):
+        system.systemctl("try-restart", WEB_UNIT, check=False)
+
+
+def _fix_ownership(ctx) -> None:
+    """Plugin hooks run as root during enable/upgrade. Anything they create (config, lock files,
+    SQLite) must end up owned by the service account, or the web UI and timers (which run as that
+    account) could not write to it later."""
+    system.chown_service(ctx.etc_dir, recursive=True)
+    system.chown_service(ctx.var_dir, recursive=True)
+    system.chown_service(ctx.log_file)
+
+
+def _step(label: str, fn, *args):
+    try:
+        return fn(*args)
+    except PluginError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise PluginError(f"{label} failed: {exc}") from exc
+
+
+def enable(plugin_id: str, progress=print) -> Manifest:
+    m = get(plugin_id)
+    if m.api_version != PLUGIN_API_VERSION:
+        raise PluginError(
+            f"Plugin '{m.id}' was written for plugin API {m.api_version}; this appliance provides {PLUGIN_API_VERSION}.")
+    system.require_root(f"Enabling '{m.id}'")
+    ctx = context(m)
+    inst = instance(m)
+    req = m.requires
+
+    for repo_id in req.get("os_enable_repos", []):
+        progress(f"Enabling the '{repo_id}' repository")
+        if not system.dnf_enable_repo(repo_id):
+            progress(f"Warning: could not enable repository '{repo_id}'; continuing (it may not exist on this OS)")
+
+    repos = [p for p in req.get("os_repos", []) if not system.rpm_installed(p)]
+    if repos:
+        progress(f"Installing repositories: {', '.join(repos)}")
+        _step("Installing OS repositories", system.dnf_install, repos)
+    pkgs = [p for p in req.get("os_packages", []) if not system.rpm_installed(p)]
+    if pkgs:
+        progress(f"Installing OS packages: {', '.join(pkgs)}")
+        _step("Installing OS packages", system.dnf_install, pkgs)
+    if req.get("python"):
+        progress(f"Installing Python packages: {', '.join(req['python'])}")
+        _step("Installing Python packages", system.pip_install, req["python"])
+
+    progress("Creating the plugin's private directories")
+    _step("Creating directories", ctx.ensure_dirs)
+
+    progress("Running the plugin's install step")
+    if not system.dry_run():
+        _step("Plugin install()", inst.install, ctx)
+
+    if m.tasks:
+        progress("Installing scheduled tasks")
+        _step("Installing scheduled tasks", _install_tasks, m)
+
+    for port in m.ports:
+        progress(f"Opening firewall port {port}")
+        _step(f"Opening port {port}", system.firewall_open, port)
+
+    if system.dry_run():
+        progress("(dry run: plugin hooks not called, state not saved)")
+        return m
+    _step("Plugin enable()", inst.enable, ctx)
+    _fix_ownership(ctx)
+
+    state = load_state()
+    state["enabled"][m.id] = {"version": m.version, "enabled_at": _now()}
+    save_state(state)
+    system.chown_service(paths.plugin_state_file())
+    system.chown_service(paths.plugin_state_file() + ".lock")
+    progress("Restarting the web UI to load the plugin")
+    _restart_web()
+    return m
+
+
+def _install_tasks(m: Manifest) -> None:
+    for task in m.tasks:
+        base, service, timer = render_task_units(m, task)
+        system.write_file(os.path.join(system.unit_dir(), base + ".service"), service)
+        system.write_file(os.path.join(system.unit_dir(), base + ".timer"), timer)
+    system.daemon_reload()
+    for task in m.tasks:
+        system.systemctl("enable", "--now", _unit_base(m.id, task["command"]) + ".timer")
+
+
+def _remove_tasks(m: Manifest) -> None:
+    for task in m.tasks:
+        base = _unit_base(m.id, task["command"])
+        system.systemctl("disable", "--now", base + ".timer", check=False)
+        for suffix in (".service", ".timer"):
+            if system.dry_run():
+                break
+            try:
+                os.remove(os.path.join(system.unit_dir(), base + suffix))
+            except OSError:
+                pass
+    if m.tasks:
+        system.daemon_reload()
+
+
+def disable(plugin_id: str, progress=print) -> Manifest:
+    m = get(plugin_id)
+    if not is_enabled(plugin_id):
+        raise PluginError(f"Plugin '{plugin_id}' is not enabled.")
+    system.require_root(f"Disabling '{m.id}'")
+    ctx = context(m)
+    inst = instance(m)
+    try:
+        if not system.dry_run():
+            inst.disable(ctx)
+    except Exception as exc:  # noqa: BLE001 - never let a plugin hook stop a disable
+        progress(f"Warning: plugin disable() raised {type(exc).__name__}: {exc}")
+    progress("Stopping scheduled tasks")
+    _remove_tasks(m)
+    still_claimed = _port_claims(exclude=m.id)
+    for port in m.ports:
+        if port in still_claimed:
+            progress(f"Keeping port {port} open (also used by {', '.join(still_claimed[port])})")
+        else:
+            progress(f"Closing firewall port {port}")
+            system.firewall_close(port)
+    if system.dry_run():
+        return m
+    state = load_state()
+    state["enabled"].pop(m.id, None)
+    save_state(state)
+    _restart_web()
+    return m
+
+
+def upgrade(plugin_id: str, progress=print) -> Manifest:
+    """Re-apply an enabled plugin after the code on disk changed (new manifest, new units, migrations)."""
+    m = get(plugin_id)
+    if not is_enabled(plugin_id):
+        raise PluginError(f"Plugin '{plugin_id}' is not enabled.")
+    old = load_state()["enabled"][plugin_id].get("version", "")
+    system.require_root(f"Upgrading '{m.id}'")
+    ctx = context(m)
+    progress(f"Upgrading {m.id} {old or '?'} -> {m.version}")
+    if m.requires.get("python"):
+        _step("Installing Python packages", system.pip_install, m.requires["python"])
+    ctx.ensure_dirs()
+    if not system.dry_run():
+        _step("Plugin upgrade()", instance(m).upgrade, ctx, old)
+        _fix_ownership(ctx)
+    if m.tasks:
+        _step("Refreshing scheduled tasks", _install_tasks, m)
+    for port in m.ports:
+        _step(f"Opening port {port}", system.firewall_open, port)
+    if system.dry_run():
+        return m
+    state = load_state()
+    state["enabled"][m.id] = {"version": m.version, "enabled_at": state["enabled"][m.id].get("enabled_at", _now()),
+                              "upgraded_at": _now()}
+    save_state(state)
+    _restart_web()
+    return m
+
+
+def uninstall(plugin_id: str, purge: bool = False, progress=print) -> Manifest:
+    m = get(plugin_id)
+    if is_enabled(plugin_id):
+        disable(plugin_id, progress)
+    if system.dry_run():
+        progress("(dry run: nothing else to show)")
+        return m
+    ctx = context(m)
+    try:
+        instance(m).uninstall(ctx, purge)
+    except Exception as exc:  # noqa: BLE001
+        progress(f"Warning: plugin uninstall() raised {type(exc).__name__}: {exc}")
+    if purge:
+        import shutil
+        for d in (ctx.etc_dir, ctx.var_dir):
+            progress(f"Deleting {d}")
+            shutil.rmtree(d, ignore_errors=True)
+    else:
+        progress(f"Configuration kept in {ctx.etc_dir} (use --purge to delete it).")
+    return m

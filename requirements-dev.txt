@@ -1,0 +1,6 @@
+-r requirements.txt
+pytest>=8.0
+# Needed to run pa-acme's tests (a plugin's own requirements; `plugin enable` installs them on a real host)
+dnspython>=2.4
+boto3>=1.34
+pywinrm>=0.4

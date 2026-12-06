@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "uapp"
+version = "0.1.0"
+description = "Utility Appliance: a small Linux appliance core that hosts installable plugins"
+requires-python = ">=3.9"
+dependencies = [
+    "requests>=2.31", "PyYAML>=6.0", "Flask>=3.0", "bcrypt>=4.1", "pyotp>=2.9", "gunicorn>=22.0", "python-pam>=2.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["uapp*"]
+
+[tool.setuptools.package-data]
+"*" = ["*.yaml", "*.html", "*.css", "*.sh", "*.md"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = ["ignore::pytest.PytestRemovedIn10Warning"]

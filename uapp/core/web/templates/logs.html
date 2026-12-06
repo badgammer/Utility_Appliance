@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block title %}Logs{% endblock %}
+{% block content %}
+<h1>Logs</h1>
+<p class="subtitle">
+  Showing last {{ n }} lines of <span class="mono">{{ log_path }}</span>.
+  {% for label in active %}
+    <span class="badge" style="border-color:#d8a531;color:#d8a531;">Running: {{ label }}</span>
+  {% endfor %}
+</p>
+<p>
+  {% for s in sources %}
+    <a class="btn {{ '' if s == source else 'btn-secondary' }} btn-small" href="{{ url_for('logs', source=s, n=n) }}">{{ 'Appliance' if s == 'core' else s }}</a>
+  {% endfor %}
+</p>
+<p>
+  <a class="btn btn-secondary" href="{{ url_for('logs', source=source, n=n) }}">Refresh</a>
+  <a class="btn btn-secondary" href="{{ url_for('logs', source=source, n=1000) }}">Show last 1000 lines</a>
+</p>
+<div class="log-box">{% for line in lines %}{{ line }}{% else %}(log file is empty or has not been created yet){% endfor %}</div>
+{% endblock %}

@@ -1,0 +1,8 @@
+{% extends "base.html" %}
+{% block title %}Notifications{% endblock %}
+{% block content %}
+<h1>Notifications</h1>
+<p class="helptext">One email sender for the whole appliance. Each enabled plugin lists the alerts it can raise below.</p>
+{% set can_write = True %}
+{% include "_notification_form.html" %}
+{% endblock %}

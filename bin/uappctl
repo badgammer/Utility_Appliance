@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Appliance console wrapper: runs the uapp CLI with the appliance's own virtualenv.
+HOME_DIR="${UAPP_HOME:-/opt/uapp}"
+PY="$HOME_DIR/venv/bin/python"
+[ -x "$PY" ] || PY="$(command -v python3)"
+export PYTHONPATH="$HOME_DIR${PYTHONPATH:+:$PYTHONPATH}"
+exec "$PY" -m uapp "$@"

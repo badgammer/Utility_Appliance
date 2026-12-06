@@ -1,0 +1,42 @@
+[Unit]
+Description=Utility Appliance web UI
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=uapp
+Group=uapp
+WorkingDirectory=/opt/uapp
+Environment=PYTHONPATH=/opt/uapp
+Environment=UAPP_HOME=/opt/uapp
+# The service account's home is the (read-only) code directory. Recent gunicorn writes a control socket
+# under $HOME/.gunicorn and logs "Control server error: Read-only file system" otherwise (the standalone
+# appliance's MSP console unit hit exactly this). Point HOME at a directory the service owns.
+Environment=HOME=/var/lib/uapp
+ExecStart=/opt/uapp/venv/bin/gunicorn \
+    --bind 0.0.0.0:8443 \
+    --certfile /etc/uapp/web-tls/webui.crt \
+    --keyfile /etc/uapp/web-tls/webui.key \
+    --workers 1 \
+    --timeout 120 \
+    "uapp.core.web:create_app()"
+Restart=on-failure
+RestartSec=5
+
+# NoNewPrivileges is intentionally NOT set (same trade-off the standalone appliance made):
+#   1. The System Updates page checks a Linux sudo user's password through PAM; pam_unix calls the
+#      setuid-root helper unix_chkpwd, which NoNewPrivileges would block.
+#   2. It starts two pre-defined root-owned units through `sudo systemctl start ...`, and sudo is
+#      setuid-root. The sudoers rule (iso-build/sudoers.d/uapp-updates) allows exactly those commands.
+# Everything else stays locked down.
+#
+# Plugin web code runs inside this process, as this user. The per-plugin directories under /etc/uapp
+# are 0700 and owned by the same account, so isolation BETWEEN plugins is by convention (each plugin
+# only opens its own ctx paths), not by the OS. See docs/ARCHITECTURE.md.
+ProtectSystem=strict
+ReadWritePaths=/etc/uapp /var/lib/uapp /var/log/uapp /run/uapp
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,76 @@
+id: pa-acme
+name: Certificates (Let's Encrypt)
+version: 1.0.0
+api_version: 1
+description: >
+  Issues and renews Let's Encrypt certificates with DNS-01 validation (Azure DNS, Cloudflare, Route 53,
+  GoDaddy, Namecheap, RFC 2136, CNAME delegation, generic webhook) and deploys them to Palo Alto
+  firewalls (GlobalProtect / SSL-TLS service profiles) and Windows/IIS servers over WinRM.
+
+requires:
+  os_enable_repos: [crb]            # EPEL's own guidance on Rocky/RHEL 9 and 10: enable CRB before installing EPEL packages
+  os_repos: [epel-release]          # certbot comes from EPEL (EPEL 10 on Rocky Linux 10)
+  os_packages: [certbot, openssl]
+  python: ["dnspython>=2.4", "boto3>=1.34", "pywinrm>=0.4", "requests>=2.31", "PyYAML>=6.0"]
+
+# This plugin only makes outbound connections (ACME, DNS APIs, firewall/WinRM management), so it
+# opens no inbound firewall ports.
+ports: []
+
+web: ".web:bp"
+nav:
+  label: Certificates
+  endpoint: pa_acme.overview
+
+events:
+  cert_expiring:
+    label: Certificate expiring soon (daily scan)
+    subject: Certificate expiring soon
+    default: true
+    key_label: Domain
+  dns_failure:
+    label: DNS challenge record could not be added or removed
+    subject: DNS challenge failed
+    default: true
+    min_hours: 6
+    key_label: Domain
+  renewal_failed:
+    label: Certificate renewal failed
+    subject: Renewal FAILED
+    default: true
+    min_hours: 6
+    key_label: Domain
+  deploy_failed:
+    label: Deploying a certificate to a target failed
+    subject: Deployment FAILED
+    default: true
+    min_hours: 6
+    key_label: Domain
+  renewal_success:
+    label: Certificate issued / renewed successfully
+    subject: Certificate renewed
+    default: false
+    key_label: Domain
+  deploy_success:
+    label: Certificate deployed successfully
+    subject: Certificate deployed
+    default: false
+    key_label: Domain
+
+commands:
+  renew:
+    exec: scripts/acme-renew.sh          # [domain] [--force]
+  redeploy:
+    exec: scripts/redeploy-cert.sh       # <domain>
+  check-expiry:
+    entry: ".expiry:command"             # [--dry-run]
+  import-legacy:
+    entry: ".importer:command"           # one-time import from a standalone PA-LE-APP appliance
+
+tasks:
+  - command: renew
+    schedule: "*-*-* 03:30:00"
+    random_delay: 1800
+  - command: check-expiry
+    schedule: "*-*-* 07:30:00"
+    random_delay: 1200

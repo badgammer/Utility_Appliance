@@ -1,0 +1,8 @@
+[Unit]
+Description=Utility Appliance - Reboot the host (triggered from the web UI after a step-up auth check)
+
+[Service]
+Type=oneshot
+User=root
+Environment=UAPP_LOG_FILE=/var/log/uapp/uapp.log
+ExecStart=/bin/sh -c 'echo "$(date -u +%%Y-%%m-%%dT%%H:%%M:%%SZ) system-update: reboot triggered from web UI" >> ${UAPP_LOG_FILE:-/var/log/uapp/uapp.log}; /usr/sbin/reboot'

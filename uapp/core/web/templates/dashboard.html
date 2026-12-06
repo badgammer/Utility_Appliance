@@ -1,0 +1,47 @@
+{% extends "base.html" %}
+{% block title %}Dashboard{% endblock %}
+{% block content %}
+<h1>Dashboard</h1>
+<p class="subtitle">One card per enabled plugin. Install more from the command line: <span class="mono">sudo uappctl plugin list</span></p>
+
+{% for pid, err in load_errors.items() %}
+<div class="flash flash-error">Plugin <strong>{{ pid }}</strong> failed to load and is unavailable: <span class="mono">{{ err }}</span></div>
+{% endfor %}
+
+{% if cards %}
+<div class="grid-3">
+  {% for c in cards %}
+  <div class="card">
+    <h2 style="margin-top:0;">{{ c.title }}
+      {% if c.health.status == 'ok' %}<span class="badge badge-ok">ok</span>
+      {% elif c.health.status == 'warn' %}<span class="badge badge-warn">attention</span>
+      {% elif c.health.status == 'fail' %}<span class="badge badge-err">problem</span>{% endif %}
+    </h2>
+    {% for s in c.stats %}
+      <div><span class="stat-value" style="font-size:22px;">{{ s.value }}</span> <span class="stat-label">{{ s.label }}</span></div>
+    {% endfor %}
+    {% if c.health.status in ('warn', 'fail') and c.health.detail %}<p class="helptext">{{ c.health.detail }}</p>{% endif %}
+    {% if c.note %}<p class="helptext">{{ c.note }}</p>{% endif %}
+    {% if c.link %}<p><a href="{{ c.link }}">{{ c.link_text }} &rarr;</a></p>{% endif %}
+  </div>
+  {% endfor %}
+</div>
+{% else %}
+<div class="card">
+  <h2 style="margin-top:0;">No plugins enabled yet</h2>
+  {% if any_available %}
+  <p>Enable the ones you need on the appliance console, then reload this page:</p>
+  <p class="mono">sudo uappctl plugin enable pa-acme</p>
+  <p><a href="{{ url_for('plugins_page') }}">See available plugins &rarr;</a></p>
+  {% else %}
+  <p>No plugins were found on this appliance.</p>
+  {% endif %}
+</div>
+{% endif %}
+
+<div class="card">
+  <h2 style="margin-top:0;">Recent appliance log activity</h2>
+  <div class="log-box">{% for line in last_lines %}{{ line }}{% else %}(no log entries yet){% endfor %}</div>
+  <p style="margin-top:10px;"><a href="{{ url_for('logs') }}">View logs &rarr;</a></p>
+</div>
+{% endblock %}

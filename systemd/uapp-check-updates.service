@@ -1,0 +1,14 @@
+[Unit]
+Description=Utility Appliance - Check for available OS updates (read-only, dnf check-update)
+
+[Service]
+Type=oneshot
+User=root
+Environment=UAPP_RUN_DIR=/run/uapp/system
+Environment=UAPP_LOG_FILE=/var/log/uapp/uapp.log
+ExecStart=/opt/uapp/libexec/check-system-updates.sh
+# Intentionally minimal sandboxing: this unit exists specifically so the
+# always-on, network-facing web UI process (which runs locked down as an
+# unprivileged user) never needs root itself. This unit is small,
+# single-purpose, only runs for a few seconds, and only does a read-only
+# "dnf check-update" -- it installs nothing.

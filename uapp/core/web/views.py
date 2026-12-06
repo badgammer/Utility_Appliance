@@ -1,0 +1,260 @@
+"""Core pages. Registered on the app directly (not a blueprint) so endpoint names stay short: 'dashboard', 'login'..."""
+import os
+
+from flask import abort, flash, jsonify, redirect, render_template, request, session, url_for
+
+from uapp.core import auth, jobs, notifications, paths, plugin_manager, system_updates
+from uapp.core.web.security import check_csrf, current_user, login_required, safe_next
+
+
+def tail_file(path: str, n: int) -> list:
+    if not os.path.exists(path):
+        return []
+    try:
+        with open(path, "r", errors="replace") as f:
+            return f.readlines()[-n:]
+    except OSError:
+        return []
+
+
+def register(app):
+    # ------------------------------------------------------------------ auth
+    @app.route("/setup", methods=["GET", "POST"])
+    def setup():
+        if auth.any_users_exist():
+            return redirect(url_for("login"))
+        if request.method == "POST":
+            username = request.form.get("username", "").strip()
+            password = request.form.get("password", "")
+            confirm = request.form.get("confirm", "")
+            enable_totp = request.form.get("enable_totp") == "on"
+            if not username or not password:
+                flash("Username and password are required.", "error")
+            elif password != confirm:
+                flash("Passwords do not match.", "error")
+            elif len(password) < 10:
+                flash("Password must be at least 10 characters.", "error")
+            else:
+                totp_secret = auth.create_user(username, password, enable_totp)
+                if enable_totp:
+                    uri = auth.totp_provisioning_uri(username, totp_secret)
+                    flash("Admin account created. Add this secret to your authenticator "
+                          f"app before logging in: {totp_secret} ({uri})", "success")
+                else:
+                    flash("Admin account created. You can now log in.", "success")
+                return redirect(url_for("login"))
+        return render_template("setup.html")
+
+    @app.route("/login", methods=["GET", "POST"])
+    def login():
+        if not auth.any_users_exist():
+            return redirect(url_for("setup"))
+        if request.method == "POST":
+            username = request.form.get("username", "").strip()
+            password = request.form.get("password", "")
+            if auth.verify_password(username, password):
+                if auth.requires_totp(username):
+                    session["pending_totp_user"] = username
+                    return redirect(url_for("login_verify"))
+                session["username"] = username
+                return redirect(safe_next(request.args.get("next"), url_for("dashboard")))
+            flash("Invalid username or password.", "error")
+        return render_template("login.html")
+
+    @app.route("/login/verify", methods=["GET", "POST"])
+    def login_verify():
+        username = session.get("pending_totp_user")
+        if not username:
+            return redirect(url_for("login"))
+        if request.method == "POST":
+            code = request.form.get("code", "").strip()
+            if auth.verify_totp(username, code):
+                session.pop("pending_totp_user", None)
+                session["username"] = username
+                return redirect(url_for("dashboard"))
+            flash("Invalid authentication code.", "error")
+        return render_template("login_verify.html")
+
+    @app.route("/logout")
+    def logout():
+        session.clear()
+        return redirect(url_for("login"))
+
+    @app.route("/account", methods=["GET", "POST"])
+    @login_required
+    def account():
+        username = current_user()
+        user = auth.load_users()["users"].get(username, {})
+        if request.method == "POST":
+            check_csrf()
+            action = request.form.get("action")
+            if action == "change_password":
+                current_pw = request.form.get("current_password", "")
+                new_pw = request.form.get("new_password", "")
+                confirm = request.form.get("confirm_password", "")
+                if not auth.verify_password(username, current_pw):
+                    flash("Current password is incorrect.", "error")
+                elif new_pw != confirm:
+                    flash("New passwords do not match.", "error")
+                elif len(new_pw) < 10:
+                    flash("New password must be at least 10 characters.", "error")
+                else:
+                    auth.set_password(username, new_pw)
+                    flash("Password updated.", "success")
+            elif action == "enable_totp":
+                secret = auth.set_totp(username, True)
+                uri = auth.totp_provisioning_uri(username, secret)
+                flash(f"MFA enabled. Add this secret to your authenticator app: {secret} ({uri})", "success")
+            elif action == "disable_totp":
+                auth.set_totp(username, False)
+                flash("MFA disabled.", "success")
+            return redirect(url_for("account"))
+        return render_template("account.html", username=username, totp_enabled=user.get("totp_enabled", False))
+
+    # ------------------------------------------------------------------ dashboard
+    @app.route("/")
+    @login_required
+    def dashboard():
+        cards = []
+        for pid in plugin_manager.enabled_ids():
+            if pid in app.config["PLUGIN_LOAD_ERRORS"]:
+                continue
+            m = plugin_manager.get(pid)
+            try:
+                w = plugin_manager.instance(m).widget(plugin_manager.context(m))
+            except Exception as exc:  # noqa: BLE001 - one bad widget must not blank the dashboard
+                w = {"title": m.name, "stats": [], "note": f"Widget failed: {type(exc).__name__}: {exc}"}
+            if not w:
+                continue
+            link = None
+            if w.get("link"):
+                try:
+                    link = url_for(w["link"])
+                except Exception:  # noqa: BLE001
+                    link = None
+            cards.append({"id": pid, "title": w.get("title") or m.name, "stats": w.get("stats") or [],
+                          "note": w.get("note") or "", "link": link,
+                          "link_text": w.get("link_text") or "Open",
+                          "health": plugin_manager.safe_health(m)})
+        return render_template(
+            "dashboard.html", cards=cards, load_errors=app.config["PLUGIN_LOAD_ERRORS"],
+            any_available=bool(plugin_manager.discover()), last_lines=tail_file(paths.core_log(), 20),
+        )
+
+    # ------------------------------------------------------------------ plugins
+    @app.route("/plugins")
+    @login_required
+    def plugins_page():
+        state = plugin_manager.load_state()["enabled"]
+        rows = []
+        for pid, m in sorted(plugin_manager.discover().items()):
+            enabled = pid in state
+            rows.append({
+                "m": m, "enabled": enabled, "since": state.get(pid, {}).get("enabled_at", ""),
+                "installed_version": state.get(pid, {}).get("version", ""),
+                "health": plugin_manager.safe_health(m) if enabled else None,
+                "load_error": app.config["PLUGIN_LOAD_ERRORS"].get(pid),
+                "tasks": [f"{t['command']} ({t['schedule']})" for t in m.tasks],
+            })
+        return render_template("plugins.html", rows=rows, problems=plugin_manager.problems())
+
+    # ------------------------------------------------------------------ logs
+    @app.route("/logs")
+    @login_required
+    def logs():
+        n = max(1, min(int(request.args.get("n", 200) or 200), 5000))
+        sources = {"core": paths.core_log()}
+        for pid in plugin_manager.enabled_ids():
+            sources[pid] = paths.plugin_log(pid)
+        source = request.args.get("source", "core")
+        if source not in sources:
+            abort(404)
+        active = [] if source == "core" else jobs.active(source)
+        return render_template("logs.html", lines=tail_file(sources[source], n), n=n, source=source,
+                               sources=list(sources), log_path=sources[source], active=active)
+
+    # ------------------------------------------------------------------ notifications
+    def _notif_result(action: str, settings: dict):
+        try:
+            if action == "test_connection":
+                return True, notifications.test_connection(settings)
+            if action == "send_test":
+                return True, notifications.send_test_email(settings)
+            return False, "Unknown action."
+        except notifications.NotificationError as exc:
+            return False, str(exc)
+        except Exception as exc:  # noqa: BLE001
+            return False, f"Unexpected error: {exc}"
+
+    @app.route("/notifications", methods=["GET", "POST"])
+    @login_required
+    def notifications_page():
+        current = notifications.load_settings()
+        settings = current
+        if request.method == "POST":
+            check_csrf()
+            settings = notifications.settings_from_form(request.form, current)
+            errors = notifications.validate(settings)
+            if errors:
+                for message in errors:
+                    flash(message, "error")
+            else:
+                notifications.save_settings(settings)
+                flash("Notification settings saved.", "success")
+                return redirect(url_for("notifications_page"))
+        return render_template("notifications.html", s=settings, groups=notifications.ui_events(),
+                               test_url=url_for("notifications_test"))
+
+    @app.route("/notifications/test", methods=["POST"])
+    @login_required
+    def notifications_test():
+        check_csrf()
+        current = notifications.load_settings()
+        settings = notifications.settings_from_form(request.form, current)
+        ok, message = _notif_result(request.form.get("action", ""), settings)
+        return jsonify({"ok": ok, "message": message})
+
+    # ------------------------------------------------------------------ system updates
+    @app.route("/system")
+    @login_required
+    def system_page():
+        return render_template(
+            "system.html",
+            check_status=system_updates.get_check_status(),
+            apply_status=system_updates.get_last_apply_status(),
+            check_in_progress=system_updates.is_check_in_progress(),
+            update_in_progress=system_updates.is_update_in_progress(),
+            sudo_group=system_updates.SUDO_GROUP,
+        )
+
+    @app.route("/system/check", methods=["POST"])
+    @login_required
+    def system_check():
+        check_csrf()
+        ok, message = system_updates.trigger_check()
+        flash(message, "success" if ok else "error")
+        return redirect(url_for("system_page"))
+
+    def _stepup(action_fn):
+        username = request.form.get("sudo_username", "")
+        password = request.form.get("sudo_password", "")
+        try:
+            ok, message = action_fn(username, password)
+            flash(message, "success" if ok else "error")
+        except system_updates.StepUpAuthError as exc:
+            flash(str(exc), "error")
+        finally:
+            password = None  # noqa: F841
+        return redirect(url_for("system_page"))
+
+    @app.route("/system/apply", methods=["POST"])
+    @login_required
+    def system_apply():
+        check_csrf()
+        return _stepup(system_updates.trigger_apply_update)
+
+    @app.route("/system/reboot", methods=["POST"])
+    @login_required
+    def system_reboot():
+        check_csrf()
+        return _stepup(system_updates.trigger_reboot)

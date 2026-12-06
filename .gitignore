@@ -1,0 +1,29 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+
+# Runtime / secrets -- never commit real config, credentials or state
+core.yaml
+users.yaml
+plugins.yaml
+web_secret_key
+*.secret
+appliance.yaml
+etc/
+
+# Logs
+*.log
+
+# ISO/image build artifacts
+iso-build/*.iso
+iso-build/output-*/
+iso-build/packer_cache/
+*.qcow2
+*.vmdk
+*.ova
+
+.DS_Store
+*.swp
+.vs/

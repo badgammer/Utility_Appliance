@@ -1,0 +1,110 @@
+# Writing a plugin
+
+A plugin is a Python package in `uapp/plugins/<package>/` (or in a directory listed in `UAPP_PLUGIN_PATH`)
+containing a `manifest.yaml`. `pa_acme/` is the worked example; `tests/plugin_factory.py` builds a minimal one.
+
+## manifest.yaml
+
+```yaml
+id: ping-monitor            # required. lowercase letters, digits, hyphens (3-40 chars). Used in URLs, paths, event names
+name: Device Up/Down Monitor  # required
+version: 0.1.0              # required
+api_version: 1              # required. Must equal the appliance's plugin API (uapp.PLUGIN_API_VERSION)
+description: One sentence.
+
+requires:
+  os_enable_repos: [crb]    # dnf repo ids to enable first (dnf config-manager --set-enabled). A failure only warns
+  os_repos: [epel-release]  # then these packages that provide repositories, in their own dnf transaction
+  os_packages: [certbot]    # then the packages you actually need
+  python: ["dnspython>=2.4"]  # pip, into the appliance venv
+
+ports: ["25/tcp"]           # inbound firewalld ports, opened on enable, closed on disable
+                            # (a port stays open while another enabled plugin also declares it)
+
+plugin: ".plugin:Plugin"    # optional; default is <package>.plugin:Plugin, and no class at all is fine
+web: ".web:bp"              # optional Flask Blueprint, mounted at /p/<id>/ when the plugin is enabled
+nav:                        # optional top-level menu entry
+  label: Devices
+  endpoint: ping_monitor.overview   # <blueprint name>.<view function>
+
+events:                     # alert types this plugin can raise; shown on the Notifications page
+  device_down:
+    label: Device went down     # checkbox text
+    subject: Device down        # email subject
+    default: true               # on by default?
+    min_hours: 1                # minimum hours between repeats of the same (event, key)
+    key_label: Device           # what the key is called in the email body (default "Item")
+
+commands:                   # things `uappctl run <id> <command> [args]` can do. exactly one of entry / exec
+  sweep:  {entry: ".jobs:sweep"}        # python: def sweep(ctx, argv) -> int
+  report: {exec: scripts/report.sh}     # script path relative to the plugin dir (cannot escape it)
+
+tasks:                      # commands that run on a schedule (systemd timer, as the service user)
+  - command: sweep
+    schedule: "*:0/1"       # systemd OnCalendar expression
+    random_delay: 30        # optional RandomizedDelaySec
+```
+
+Relative references starting with `.` resolve inside the plugin package. Invalid manifests are skipped
+and listed on the Plugins page and in `uappctl plugin list`; one bad plugin never hides the others.
+
+## Lifecycle hooks (`uapp/core/plugin.py`)
+
+Subclass `BasePlugin`; every hook has a safe default.
+
+| Hook | When | Notes |
+|---|---|---|
+| `install(ctx)` | `plugin enable`, after requirements and directories | **Must be idempotent**: re-running `enable` is the repair path. Runs as root. |
+| `enable(ctx)` | after units and ports are in place | |
+| `disable(ctx)` | before timers stop and ports close | An exception here is reported but never blocks the disable. |
+| `upgrade(ctx, from_version)` | `plugin upgrade`, code changed | Put data migrations here. |
+| `uninstall(ctx, purge)` | `plugin uninstall` | `purge=True` deletes the plugin's `/etc` and `/var` afterwards. |
+| `health(ctx) -> dict` | dashboard, Plugins page, `plugin status` | `{"status": "ok"\|"warn"\|"fail"\|"unknown", "detail": "..."}`. Exceptions are contained. |
+| `widget(ctx) -> dict\|None` | dashboard | Plain data: `title`, `stats: [{label, value}]`, `note`, `link` (endpoint name), `link_text`. The core renders it. |
+
+`enable` and `upgrade` run as root. Files your hooks create are chowned to the service account afterwards
+(so the web UI and timers can write them); do not rely on root-only permissions for plugin files.
+
+## `ctx` (`uapp/core/context.py`)
+
+```
+ctx.id  ctx.name  ctx.version
+ctx.etc_dir ctx.var_dir ctx.log_file        private directories, created on enable
+ctx.config_path(name)  ctx.load_config(default)  ctx.save_config(data)    atomic, 0600, 30 rolling backups
+ctx.log                                     logging.Logger "uapp.plugin.<id>"
+ctx.notify(event, key="", detail="")        email alert through the core sender; never raises
+ctx.jobs                                    start_background / is_busy / active
+ctx.system                                  dnf / pip / systemctl / firewalld wrappers
+```
+
+Open only your own `ctx` paths. See the trust model in `ARCHITECTURE.md`.
+
+## Web code
+
+- Create `bp = Blueprint("<id with underscores>", __name__, template_folder="templates")`. **Do not set a
+  `url_prefix`**; the core mounts you at `/p/<id>/`.
+- Namespace templates under `templates/<package>/` so they cannot collide with core templates, and
+  `{% extends "base.html" %}` to get the shell.
+- Use relative endpoints (`url_for('.domains_list')`) inside your blueprint; use `url_for('logs', source='<id>')`
+  to link to your log.
+- Login is enforced for you. **Call `check_csrf()` in every POST handler** and put `csrf_token()` in forms
+  (`from uapp.core.web.security import check_csrf`).
+- Never hard-code `/p/<id>/` in JavaScript; use `url_for` (see `domain_form.html` for the pattern).
+- A plugin whose web module raises on import is skipped and shown as "failed to load".
+
+## Alerts
+
+Declare events in the manifest, then call `ctx.notify("device_down", key="router-1", detail="...")`.
+From a shell script or another process: `python -m uapp notify event ping-monitor.device_down --key router-1`
+(always exits 0, so it can never fail the script that calls it).
+
+## Running things
+
+`uappctl run <id> <command> [args]` is what timers execute, so test a scheduled command by running it by hand.
+Its exit code is the command's exit code.
+
+## Testing
+
+Tests never touch the host: `tests/conftest.py` points every path at a temp dir and sets `UAPP_FAKE_SYSTEM=1`.
+`tests/plugin_factory.make_plugin()` writes a throwaway plugin so the manager and web shell can be
+exercised end to end (see `test_plugin_manager.py` and `test_web.py`).

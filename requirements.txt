@@ -1,0 +1,10 @@
+# Core only. Each plugin's own Python requirements are listed in its manifest.yaml and installed
+# by `uappctl plugin enable <id>`.
+requests>=2.31
+PyYAML>=6.0
+Flask>=3.0
+bcrypt>=4.1
+pyotp>=2.9
+gunicorn>=22.0
+# Step-up (PAM) authentication for the System Updates page. Pure Python, binds to the system libpam.
+python-pam>=2.0

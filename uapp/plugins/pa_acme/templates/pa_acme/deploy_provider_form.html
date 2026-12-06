@@ -1,0 +1,82 @@
+{% extends "base.html" %}
+{% block title %}{{ "Edit" if mode == "edit" else "Add" }} Deploy Target{% endblock %}
+{% block content %}
+<h1>{{ "Edit" if mode == "edit" else "Add" }} deploy target</h1>
+{% set active_tab = "deploy_providers" %}
+{% include "pa_acme/_subnav.html" %}
+{% if mode == "new" %}
+<div class="card">
+  <label for="type_selector">Deploy target type</label>
+  <select id="type_selector" onchange="location.search = '?type=' + this.value">
+    {% for type_key, meta in provider_fields.items() %}
+      <option value="{{ type_key }}" {% if type_key == selected_type %}selected{% endif %}>{{ meta.label }}</option>
+    {% endfor %}
+  </select>
+  <p class="helptext">Choose a type to see the connection settings it needs, then fill in the form below.</p>
+</div>
+{% endif %}
+<div class="card">
+  <form method="post">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <input type="hidden" name="type" value="{{ selected_type }}">
+    {% if mode == "new" %}
+    <label for="instance_name">Instance name (unique, e.g. "hq-firewall" or "iis01-prod")</label>
+    <input type="text" id="instance_name" name="instance_name" required>
+    {% else %}
+    <label>Instance name</label>
+    <input type="text" value="{{ instance_name }}" readonly>
+    <label>Type</label>
+    <input type="text" value="{{ provider_fields[selected_type].label }}" readonly>
+    {% endif %}
+    <h2>{{ provider_fields[selected_type].label }} settings</h2>
+    {% if selected_type == "panos" %}
+      <p class="helptext">
+        Prefer a long-lived API key. Only fill in one auth method -- API key takes priority if both are present.
+        <strong>Required admin role permissions</strong> (Device &gt; Admin Roles &gt; &lt;role&gt; &gt; XML API tab):
+        Configuration, Import, and Commit are needed to deploy certificates; <strong>Operational Requests</strong>
+        is additionally needed for the "Test connection" button (it calls a <code>show system info</code>
+        operational command) -- a role missing Operational Requests can still deploy certificates successfully
+        even though "Test connection" fails, which is expected, not a sign anything else is broken.
+      </p>
+    {% elif selected_type == "iis" %}
+      <p class="helptext">
+        Requires WinRM listening on the target Windows host (typically HTTPS/5986 with NTLM or Kerberos) and
+        <code>pywinrm</code> installed in this appliance's venv. Leave "Verify WinRM TLS certificate" unchecked
+        for a self-signed WinRM listener certificate, the same way PAN-OS's "Verify TLS certificate" works for
+        self-signed management certs. See the README for the one-time <code>winrm quickconfig</code> steps.
+      </p>
+    {% endif %}
+    {% for field in provider_fields[selected_type].fields %}
+      {% if field.type == "checkbox" %}
+        <div class="checkbox-row">
+          <input type="checkbox" id="{{ field.name }}" name="{{ field.name }}"
+                 {% if existing_settings.get(field.name, field.get('default', False)) %}checked{% endif %}>
+          <label for="{{ field.name }}" style="margin:0;">{{ field.label }}</label>
+        </div>
+      {% elif field.type == "select" %}
+        <label for="{{ field.name }}">{{ field.label }}{% if field.get("required") %} *{% endif %}</label>
+        <select id="{{ field.name }}" name="{{ field.name }}">
+          {% for opt in field.options %}
+            <option value="{{ opt }}" {% if existing_settings.get(field.name, field.get('default')) == opt %}selected{% endif %}>{{ opt }}</option>
+          {% endfor %}
+        </select>
+      {% else %}
+        <label for="{{ field.name }}">{{ field.label }}{% if field.get("required") %} *{% endif %}</label>
+        <input
+          type="{{ 'password' if field.get('secret') else ('number' if field.type == 'number' else 'text') }}"
+          id="{{ field.name }}" name="{{ field.name }}"
+          {% if field.get("secret") %}
+            placeholder="{{ '(unchanged - leave blank to keep current value)' if mode == 'edit' and existing_settings.get(field.name) else 'Enter value' }}"
+          {% else %}
+            value="{{ existing_settings.get(field.name, field.get('default', '')) }}"
+          {% endif %}
+          {% if field.get("required") and not (mode == "edit" and field.get("secret")) %}required{% endif %}>
+      {% endif %}
+    {% endfor %}
+    <div class="form-actions">
+      <button type="submit" class="btn">{{ "Save changes" if mode == "edit" else "Add deploy target" }}</button>
+      <a href="{{ url_for('.deploy_providers_list') }}" class="btn btn-secondary">Cancel</a>
+    </div>
+  </form>
+</div>
+{% endblock %}
