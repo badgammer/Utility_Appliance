@@ -16,8 +16,10 @@ Security model (read this before changing anything here):
   3. Before the web UI will even attempt step 1 for "Apply updates" or
      "Reboot" (NOT for the read-only "Check for updates"), it requires
      the requester to separately authenticate with a real Linux
-     sudo-capable ("wheel" group by default) account's username and
-     password via PAM. This is a step-up authentication check in
+     sudo-capable ("wheel" group) account's username and password via
+     PAM. That check runs AS ROOT in a tiny helper started through one
+     sudoers line (see stepup_helper.py): pam_unix will not let the
+     unprivileged web account verify any other user's password. This is a step-up authentication check in
      addition to the normal web UI login -- knowing the web UI password
      alone is not sufficient to apply updates or reboot the box.
   4. That password is used only in-memory, for the single PAM
@@ -30,6 +32,7 @@ Security model (read this before changing anything here):
 """
 
 import grp
+import json
 import logging
 import os
 import shlex
@@ -40,7 +43,12 @@ from uapp.core import paths
 
 log = logging.getLogger("uapp.system_updates")
 
-SUDO_GROUP = os.environ.get("UAPP_SUDO_GROUP", "wheel")
+# Fixed, not configurable: the password check runs in a root helper that sudo starts with a clean
+# environment, so an environment override on the web unit could never reach it.
+SUDO_GROUP = "wheel"
+# The exact command the web process runs. iso-build/sudoers.d/uapp-updates must allow exactly this.
+STEPUP_HELPER = "/opt/uapp/libexec/verify-stepup.sh"
+STEPUP_ARGV = ["sudo", "-n", STEPUP_HELPER]
 
 CHECK_UNIT = "uapp-check-updates.service"
 UPDATE_UNIT = "uapp-updates.service"
@@ -51,7 +59,10 @@ def _run_dir() -> str:
     return os.path.join(paths.run(), "system")
 
 _FAILED_STEPUP_ATTEMPTS = {}
-MAX_STEPUP_ATTEMPTS = 5
+# Kept BELOW the default pam_faillock threshold on Rocky/RHEL (deny=3). The check now runs as root through
+# the real PAM stack, so failed tries count against the real Linux account; this stops the web form from
+# locking that account out before the web UI's own limit applies.
+MAX_STEPUP_ATTEMPTS = 2
 STEPUP_LOCKOUT_SECONDS = 300
 
 
@@ -113,6 +124,20 @@ def _is_in_sudo_group(username: str) -> bool:
     return False
 
 
+def _run_stepup_helper(username: str, password: str) -> tuple:
+    """Ask the root helper to check the pair. Credentials go over stdin only. Returns (exit code, stderr)."""
+    payload = json.dumps({"username": username, "password": password})
+    try:
+        r = subprocess.run(STEPUP_ARGV, input=payload, capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        return -1, "timed out"
+    except FileNotFoundError as exc:
+        return -1, str(exc)
+    finally:
+        payload = None  # noqa: F841
+    return r.returncode, (r.stderr or "").strip()
+
+
 def verify_step_up_credentials(username: str, password: str) -> None:
     """
     Raises StepUpAuthError with a user-safe message if the credentials
@@ -128,38 +153,39 @@ def verify_step_up_credentials(username: str, password: str) -> None:
             "Too many failed attempts for this account. Try again in a few minutes."
         )
 
-    try:
-        import pam
-    except ImportError:
-        log.error("python-pam is not installed -- cannot perform step-up authentication")
-        raise StepUpAuthError(
-            "Step-up authentication is not available: the 'python-pam' package is not "
-            "installed on this appliance. Run 'pip install python-pam' in the appliance's "
-            "venv and restart uapp-web.service."
-        )
-
-    authenticated = pam.pam().authenticate(username, password, service="login")
-    # Drop our local reference to the password as soon as we're done with
-    # it. This does not guarantee the underlying memory is scrubbed
-    # (Python strings are immutable and may have been copied internally
-    # by the pam binding), but avoids holding an unnecessary extra
-    # reference alive for the rest of the request.
+    rc, err = _run_stepup_helper(username, password)
     password = None  # noqa: F841
 
-    if not authenticated:
+    if rc == 0:
+        pass
+    elif rc == 10:
         _record_stepup_failure(username)
         log.warning("Step-up authentication FAILED for user '%s'", username)
         raise StepUpAuthError("Invalid username or password.")
-
-    if not _is_in_sudo_group(username):
+    elif rc == 11:
         _record_stepup_failure(username)
-        log.warning(
-            "Step-up authentication succeeded for '%s' but the account is not in "
-            "the '%s' group -- refusing to proceed", username, SUDO_GROUP,
-        )
+        log.warning("Step-up authentication succeeded for '%s' but the account is not in the '%s' group "
+                    "-- refusing to proceed", username, SUDO_GROUP)
         raise StepUpAuthError(
             f"'{username}' authenticated successfully but is not a member of the "
             f"'{SUDO_GROUP}' sudo group, so this action was refused."
+        )
+    elif rc == 12:
+        log.error("python-pam is not installed -- cannot perform step-up authentication")
+        raise StepUpAuthError(
+            "Step-up authentication is not available: the 'python-pam' package is not installed in the "
+            "appliance's venv. Run 'sudo /opt/uapp/venv/bin/pip install python-pam' and try again."
+        )
+    elif rc == 13:
+        raise StepUpAuthError("That username or password could not be used (unexpected characters).")
+    else:
+        # sudo itself refused or the script is missing: an install problem, not a wrong password. Say so,
+        # because "Invalid username or password" here would send the operator down the wrong path.
+        log.error("Step-up helper could not run (exit %s): %s", rc, err)
+        raise StepUpAuthError(
+            "The password-check helper could not be started, so nothing was changed. This host is missing "
+            "the step-up sudoers rule or script: re-run 'sudo bash ./install.sh' from the current source. "
+            f"(detail: {(err or 'exit ' + str(rc))[:160]})"
         )
 
     _clear_stepup_failures(username)

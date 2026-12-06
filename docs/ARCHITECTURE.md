@@ -80,6 +80,15 @@ request file and treats it as hostile input (regular file opened with `O_NOFOLLO
 service account, under 4 KB, JSON, action in {enable, disable, upgrade}, plugin id must be one the appliance
 itself discovered under `/opt/uapp`). Nothing from the request reaches a shell.
 
+The password check itself runs as root. `pam_unix` only lets a non-root process verify its own password (its
+setuid helper exists for re-authenticating the calling user), so the unprivileged web account can never
+verify another Linux user's password, however correct it is. The web process therefore runs one more fixed
+sudoers command, `/opt/uapp/libexec/verify-stepup.sh` (no arguments allowed), and sends the credentials as
+JSON on stdin (never on a command line or in a file). The helper (`uapp/core/stepup_helper.py`) validates the
+user name against a strict pattern, makes one PAM call, checks `wheel` membership, and answers with an exit
+code. System Updates uses the same helper. Failed tries count against the real Linux account's own
+`pam_faillock` policy (default 3 on Rocky/RHEL), so the web form locks out after 2.
+
 What the password prompt protects: someone with only a logged-in browser session. What it does not:
 a compromised web process, which could write the request and call the sudoers rule itself. That is the
 same trust level as System Updates and as `sudo uappctl`. The runner therefore also refuses to run if the

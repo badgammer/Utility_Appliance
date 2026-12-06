@@ -24,11 +24,10 @@ ExecStart=/opt/uapp/venv/bin/gunicorn \
 Restart=on-failure
 RestartSec=5
 
-# NoNewPrivileges is intentionally NOT set (same trade-off the standalone appliance made):
-#   1. The System Updates page checks a Linux sudo user's password through PAM; pam_unix calls the
-#      setuid-root helper unix_chkpwd, which NoNewPrivileges would block.
-#   2. It starts two pre-defined root-owned units through `sudo systemctl start ...`, and sudo is
-#      setuid-root. The sudoers rule (iso-build/sudoers.d/uapp-updates) allows exactly those commands.
+# NoNewPrivileges is intentionally NOT set: the System Updates and Plugins pages start root-owned units and
+# the step-up password check through `sudo`, and sudo is setuid-root, which NoNewPrivileges would block.
+# The sudoers rule (iso-build/sudoers.d/uapp-updates) allows exactly those fixed commands and nothing else.
+# (The password check itself runs as root inside that helper, so this process never needs to read /etc/shadow.)
 # Everything else stays locked down.
 #
 # Plugin web code runs inside this process, as this user. The per-plugin directories under /etc/uapp

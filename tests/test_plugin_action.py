@@ -313,12 +313,17 @@ def test_wrong_step_up_credentials_start_nothing(client, systemd, monkeypatch):
 
 
 def test_non_sudo_group_account_is_refused_with_the_real_message(client, monkeypatch):
-    fake_pam = types.ModuleType("pam")                         # no libpam needed to run the tests
-    fake_pam.pam = lambda: types.SimpleNamespace(authenticate=lambda u, p, service="login": True)
-    monkeypatch.setitem(sys.modules, "pam", fake_pam)
-    monkeypatch.setattr(system_updates, "_is_in_sudo_group", lambda u: False)
+    monkeypatch.setattr(system_updates, "STEPUP_ARGV", _fake_helper(11))
     r = _post(client, "t-demo", "enable", user="alice")
     assert b"not a member of the" in r.data and not pm.is_enabled("t-demo")
+
+
+def _fake_helper(code, record=None):
+    """Stand-in for `sudo -n verify-stepup.sh`: a real subprocess that reads stdin and exits with `code`."""
+    script = ("import sys, json; raw = sys.stdin.read(); "
+              + (f"open({record!r}, 'w').write(json.dumps({{'argv': sys.argv[1:], 'stdin': raw}})); " if record else "")
+              + f"sys.exit({code})")
+    return [sys.executable, "-c", script]
 
 
 def test_successful_enable_round_trip(client, monkeypatch):

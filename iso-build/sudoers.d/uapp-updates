@@ -27,3 +27,8 @@ uapp ALL=(root) NOPASSWD: /usr/bin/systemctl start uapp-reboot.service
 # a request file and validates it itself (uapp/core/plugin_action.py). This line must stay in step with
 # plugin_action.START_ARGV (a test compares them).
 uapp ALL=(root) NOPASSWD: /usr/bin/systemctl start --no-block uapp-plugin-action.service
+
+# Step-up password check (System Updates and Plugins pages). The web process cannot verify another Linux
+# user's password itself (pam_unix only lets a non-root process check its own), so it asks this root
+# script, passing the credentials on stdin. The trailing "" means NO arguments are allowed.
+uapp ALL=(root) NOPASSWD: /opt/uapp/libexec/verify-stepup.sh ""

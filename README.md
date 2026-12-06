@@ -23,7 +23,7 @@ See `docs/ARCHITECTURE.md` for the design, `docs/PLUGINS.md` for writing a plugi
 ## What this repository does and does not give you yet
 
 Phase 0 proves the plugin contract on code that already worked in production. Everything that was
-testable without a real appliance is covered by the test suite (`pytest`, 176 tests). Things that
+testable without a real appliance is covered by the test suite (`pytest`, 219 tests). Things that
 **have not been run** and need a first pass on a real host:
 
 - `install.sh` on Rocky Linux 10 (syntax-checked only), including the kickstart and the ISO builder
@@ -39,6 +39,7 @@ testable without a real appliance is covered by the test suite (`pytest`, 176 te
 |---|---|
 | `sudo: uappctl: command not found` | `sudo` on Rocky/RHEL ignores your PATH and uses its own `secure_path`, which does not include `/usr/local/bin`. `install.sh` now links the command into `/usr/sbin`. On a host installed earlier: `sudo ln -sf /opt/uapp/bin/uappctl /usr/sbin/uappctl`, or just run `sudo /opt/uapp/bin/uappctl plugin list`. |
 | `$'\r': command not found`, `bad interpreter: ...^M` | The files have Windows line endings (a Windows checkout or zip). `.gitattributes` now forces LF for scripts. On the host: `sed -i 's/\r$//' install.sh`, then `sudo bash ./install.sh`; the installer fixes the other scripts itself. |
+| Plugins or System page says "Invalid username or password" for a password that is right | Fixed in this version. The web UI runs as the unprivileged `uapp` account, and `pam_unix` only lets a non-root process verify its own password, so the old in-process check could never pass. The check now runs as root through `libexec/verify-stepup.sh`. Update the source and re-run `sudo bash ./install.sh` (it installs the script and the sudoers line). Check: `sudo -u uapp sudo -n -l` should list `/opt/uapp/libexec/verify-stepup.sh ""`. If you then see "helper could not be started", the sudoers line is missing. If a right password still fails, check `sudo faillock --user <name>` (reset with `--reset`) and `journalctl -u uapp-web -n 30`. |
 | Plugins page says it could not start the action (`a password is required`) | The host has the old sudoers rule. Re-run `sudo bash ./install.sh` from the current source to install the new unit and rule. |
 
 ## Rocky Linux 10 notes
