@@ -177,21 +177,51 @@ def get(plugin_id: str) -> Manifest:
 # ------------------------------------------------------------------ state
 
 def load_state() -> dict:
-    data = yamlstore.load(paths.plugin_state_file(), {"enabled": {}})
+    """The enabled-plugins record. STRICT: raises PluginError if the file cannot be read or parsed, so
+    enable/disable/upgrade can never carry on from an empty guess and overwrite a record they could not read."""
+    path = paths.plugin_state_file()
+    try:
+        data = yamlstore.load(path, {"enabled": {}})
+    except (OSError, yaml.YAMLError) as exc:
+        raise PluginError(
+            f"Cannot read {path}: {exc}. If this says 'Permission denied', run: "
+            f"sudo chown -R {system.service_user()}:{system.service_user()} {paths.etc()}   "
+            "If the file is damaged, restore one from the backups/ directory next to it.") from exc
     data.setdefault("enabled", {})
     return data
 
 
+def state_problem():
+    """None if the state file is fine, else the message to show. Read-only callers (web UI) use this."""
+    try:
+        load_state()
+        return None
+    except PluginError as exc:
+        return str(exc)
+
+
 def save_state(data: dict) -> None:
     yamlstore.save(paths.plugin_state_file(), data, backup=False)
+    # Belt and braces with yamlstore's own ownership handling: the web UI reads this file as the service
+    # account on every request, so it must never be left root-owned.
+    system.chown_service(paths.plugin_state_file())
+    system.chown_service(paths.plugin_state_file() + ".lock")
 
 
 def enabled_ids() -> list:
-    return sorted(i for i in load_state()["enabled"] if i in discover())
+    """Read-only: an unreadable state file means "none enabled" here, so the web UI can still start and
+    tell the operator what is wrong (see state_problem()) instead of crashing."""
+    try:
+        return sorted(i for i in load_state()["enabled"] if i in discover())
+    except PluginError:
+        return []
 
 
 def is_enabled(plugin_id: str) -> bool:
-    return plugin_id in load_state()["enabled"]
+    try:
+        return plugin_id in load_state()["enabled"]
+    except PluginError:
+        return False
 
 
 # ------------------------------------------------------------------ loading code
@@ -409,7 +439,7 @@ def _remove_tasks(m: Manifest) -> None:
 
 def disable(plugin_id: str, progress=print) -> Manifest:
     m = get(plugin_id)
-    if not is_enabled(plugin_id):
+    if plugin_id not in load_state()["enabled"]:
         raise PluginError(f"Plugin '{plugin_id}' is not enabled.")
     system.require_root(f"Disabling '{m.id}'")
     ctx = context(m)
@@ -440,7 +470,7 @@ def disable(plugin_id: str, progress=print) -> Manifest:
 def upgrade(plugin_id: str, progress=print) -> Manifest:
     """Re-apply an enabled plugin after the code on disk changed (new manifest, new units, migrations)."""
     m = get(plugin_id)
-    if not is_enabled(plugin_id):
+    if plugin_id not in load_state()["enabled"]:
         raise PluginError(f"Plugin '{plugin_id}' is not enabled.")
     old = load_state()["enabled"][plugin_id].get("version", "")
     system.require_root(f"Upgrading '{m.id}'")
@@ -468,7 +498,7 @@ def upgrade(plugin_id: str, progress=print) -> Manifest:
 
 def uninstall(plugin_id: str, purge: bool = False, progress=print) -> Manifest:
     m = get(plugin_id)
-    if is_enabled(plugin_id):
+    if plugin_id in load_state()["enabled"]:
         disable(plugin_id, progress)
     if system.dry_run():
         progress("(dry run: nothing else to show)")

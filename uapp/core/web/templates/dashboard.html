@@ -2,6 +2,11 @@
 {% block title %}Dashboard{% endblock %}
 {% block content %}
 <h1>Dashboard</h1>
+{% if state_problem %}
+<div class="flash flash-error"><strong>The plugin list could not be read, so no plugins are shown or loaded.</strong>
+  <span class="mono">{{ state_problem }}</span><br>
+  After fixing it, restart the web service: <span class="mono">sudo systemctl restart uapp-web</span></div>
+{% endif %}
 <p class="subtitle">One card per enabled plugin. Add or remove them on the <a href="{{ url_for('plugins_page') }}">Plugins</a> page.</p>
 
 {% for pid, err in load_errors.items() %}

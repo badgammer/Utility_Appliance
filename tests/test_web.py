@@ -364,3 +364,26 @@ def test_acme_pages_render_with_data(acme):
     assert "SSL-X" in page and "example.com" in page
     form = c.get("/p/pa-acme/domains/*.example.com/edit").data.decode()
     assert "/p/pa-acme/deploy-providers/__NAME__/options" in form      # fetch URL is blueprint-aware, not hardcoded
+
+
+# ------------------------------------------------------------------ unreadable plugin state must not take the UI down
+
+def test_web_ui_stays_up_and_explains_when_plugins_yaml_cannot_be_read(make_client):
+    enable("pa-acme")
+    app, c = make_client()                                       # logged in; users.yaml is fine
+    state = paths.plugin_state_file()
+    os.chmod(state, 0o000) if os.geteuid() != 0 else open(state, "w").write("enabled: [unclosed")
+    try:
+        app, c = make_client(logged_in=False)                    # a fresh process starting up against the bad file
+        assert c.post("/login", data={"username": "admin", "password": PW}).status_code == 302
+        dash = c.get("/")
+        assert dash.status_code == 200 and b"plugin list could not be read" in dash.data
+        assert b"sudo systemctl restart uapp-web" in dash.data
+        page = c.get("/plugins")
+        assert page.status_code == 200 and b"Cannot read" in page.data
+        assert c.get("/p/pa-acme/").status_code == 404           # nothing mounted from a record we could not read
+        r = c.post("/plugins/pa-acme/action", data={"csrf_token": csrf(c, "/plugins"), "action": "disable",
+                                                    "sudo_username": "x", "sudo_password": "y"}, follow_redirects=True)
+        assert r.status_code == 200 and b"is not enabled" not in r.data      # not a misleading "not enabled"
+    finally:
+        os.chmod(state, 0o600) if os.geteuid() != 0 else None

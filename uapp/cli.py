@@ -162,7 +162,12 @@ def main(argv=None) -> int:
     if args.dry_run:
         os.environ["UAPP_DRY_RUN"] = "1"
     _setup_logging()
-    rc = args.fn(args)
+    from uapp.core import plugin_manager
+    try:
+        rc = args.fn(args)
+    except plugin_manager.PluginError as exc:      # e.g. an unreadable plugins.yaml: a message, not a traceback
+        print(f"ERROR: {exc}", file=sys.stderr)
+        rc = 1
     if args.dry_run:
         from uapp.core import system
         for call in system.CALLS:

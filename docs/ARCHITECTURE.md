@@ -95,6 +95,19 @@ same trust level as System Updates and as `sudo uappctl`. The runner therefore a
 plugin's directories contain a symbolic link, and the shared file helpers never follow links
 (`lchown`, `O_NOFOLLOW`), so a planted link cannot point root at an arbitrary file.
 
+## File ownership (why root-run commands cannot lock the web UI out)
+
+`uappctl` and the plugin runner execute as root; the web UI reads the same files as the `uapp` account on every
+request. Anything root creates would be root-owned 0600 and unreadable to the web process, which crashed it at
+startup once (uninstalling a plugin rewrote `plugins.yaml` as root). Two defences, plus a third for the failure case:
+
+1. `yamlstore.save` gives every file it creates (data, lock, backups directory, backup copies) the owner and group of
+   the directory it lives in, before the file becomes visible. No-op for non-root.
+2. `plugin_manager.save_state` also hands `plugins.yaml` and its lock back to the service account explicitly.
+3. The web UI treats an unreadable or damaged `plugins.yaml` as "no plugins" and shows a banner with the fix, instead
+   of failing to start. The mutating commands (`enable`/`disable`/`upgrade`/`uninstall`, and the Plugins page) refuse
+   to act on a record they cannot read, so a damaged file is never overwritten from an empty guess.
+
 ## Known limits in phase 0
 
 - Background renewals started from the web UI are still detached subprocesses with lock files

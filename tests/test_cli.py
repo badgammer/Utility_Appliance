@@ -88,3 +88,10 @@ def test_wrapper_script_runs_with_the_appliance_python():
     env = dict(os.environ, UAPP_HOME=ROOT)
     r = subprocess.run(["bash", os.path.join(ROOT, "bin", "uappctl"), "plugin", "list"], env=env, capture_output=True, text=True)
     assert r.returncode == 0 and "pa-acme" in r.stdout, r.stderr
+
+
+def test_unreadable_state_is_a_message_not_a_traceback(capsys):
+    open(os.environ["UAPP_ETC"] + "/plugins.yaml", "w").write("enabled: [unclosed")
+    assert main("plugin", "list") == 1
+    err = capsys.readouterr().err
+    assert "ERROR: Cannot read" in err and "Traceback" not in err

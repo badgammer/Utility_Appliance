@@ -117,6 +117,9 @@ def request_action(action: str, plugin_id: str, requested_by: str, authenticated
         manifest = plugin_manager.get(plugin_id)
     except plugin_manager.PluginError as exc:
         return False, str(exc)
+    problem = plugin_manager.state_problem()
+    if problem:                       # never guess "not enabled" from a record we could not read
+        return False, problem
     enabled = plugin_manager.is_enabled(manifest.id)
     if action == "enable" and enabled:
         return False, f"'{manifest.id}' is already enabled. Use Upgrade to re-apply it."

@@ -138,6 +138,7 @@ def register(app):
                           "health": plugin_manager.safe_health(m)})
         return render_template(
             "dashboard.html", cards=cards, load_errors=app.config["PLUGIN_LOAD_ERRORS"],
+            state_problem=plugin_manager.state_problem(),
             any_available=bool(plugin_manager.discover()), last_lines=tail_file(paths.core_log(), 20),
         )
 
@@ -145,7 +146,8 @@ def register(app):
     @app.route("/plugins")
     @login_required
     def plugins_page():
-        state = plugin_manager.load_state()["enabled"]
+        problem = plugin_manager.state_problem()
+        state = {} if problem else plugin_manager.load_state()["enabled"]
         rows = []
         for pid, m in sorted(plugin_manager.discover().items()):
             enabled = pid in state
@@ -160,7 +162,7 @@ def register(app):
         running = plugin_action.is_running()
         if st.get("state") == "running" and not running:
             st = {**st, "state": "failed", "message": "The action stopped unexpectedly. See the log below."}
-        return render_template("plugins.html", rows=rows, problems=plugin_manager.problems(), action_status=st,
+        return render_template("plugins.html", rows=rows, problems=plugin_manager.problems(), state_problem=problem, action_status=st,
                                action_running=running, action_log=plugin_action.get_log(),
                                sudo_group=system_updates.SUDO_GROUP)
 

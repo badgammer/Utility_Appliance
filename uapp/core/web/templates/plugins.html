@@ -2,6 +2,11 @@
 {% block title %}Plugins{% endblock %}
 {% block content %}
 <h1>Plugins</h1>
+{% if state_problem %}
+<div class="flash flash-error"><strong>The plugin list could not be read, so no plugins are shown or loaded.</strong>
+  <span class="mono">{{ state_problem }}</span><br>
+  After fixing it, restart the web service: <span class="mono">sudo systemctl restart uapp-web</span></div>
+{% endif %}
 <p class="subtitle">Enable only what this appliance needs. Enabling installs packages and system services, so each action asks for the username and password of a Linux account in the <span class="mono">{{ sudo_group }}</span> group (the same check as System Updates).</p>
 
 {% for pkg, probs in problems.items() %}

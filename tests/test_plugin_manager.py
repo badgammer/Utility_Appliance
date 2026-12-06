@@ -296,3 +296,42 @@ def test_pa_acme_enables_crb_before_epel_and_certbot():
     c = calls()
     assert c.index("dnf config-manager --set-enabled crb") < c.index("dnf install -y epel-release") \
         < c.index("dnf install -y certbot openssl")
+
+
+# ------------------------------------------------------------------ the "uninstalled a plugin and the web UI died" bug
+# disable()/upgrade() ran as root and left plugins.yaml root-owned 0600; the web service (user 'uapp')
+# then could not read it, create_app() raised, and the browser saw "connection refused".
+
+def test_state_file_is_handed_back_to_the_service_account_by_every_state_change(demo, monkeypatch):
+    handed = []
+    monkeypatch.setattr(system, "chown_service", lambda p, recursive=False: handed.append(p))
+    state = os.environ["UAPP_ETC"] + "/plugins.yaml"
+    pm.enable("t-demo", progress=lambda m: None)
+    assert state in handed and state + ".lock" in handed
+    for action in (lambda: pm.upgrade("t-demo", progress=lambda m: None),
+                   lambda: pm.disable("t-demo", progress=lambda m: None)):
+        handed.clear()
+        action()
+        assert state in handed and state + ".lock" in handed, "state file left owned by the caller (root)"
+    pm.enable("t-demo", progress=lambda m: None)
+    handed.clear()
+    pm.uninstall("t-demo", progress=lambda m: None)
+    assert state in handed
+
+
+def test_unreadable_or_damaged_state_is_a_clear_error_for_writers_and_empty_for_readers(demo):
+    state = os.environ["UAPP_ETC"] + "/plugins.yaml"
+    open(state, "w").write("enabled: [unclosed")
+    assert pm.enabled_ids() == [] and pm.is_enabled("t-demo") is False          # readers: degrade
+    assert "Cannot read" in pm.state_problem() and "chown" in pm.state_problem()
+    for call in (lambda: pm.enable("t-demo", progress=lambda m: None),
+                 lambda: pm.disable("t-demo", progress=lambda m: None),
+                 lambda: pm.upgrade("t-demo", progress=lambda m: None),
+                 lambda: pm.uninstall("t-demo", progress=lambda m: None)):
+        with pytest.raises(pm.PluginError, match="Cannot read"):                # writers: refuse, never overwrite
+            call()
+    assert open(state).read() == "enabled: [unclosed"                          # the damaged record was not clobbered
+
+
+def test_state_problem_is_none_when_fine(demo):
+    assert pm.state_problem() is None
