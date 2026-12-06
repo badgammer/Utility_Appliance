@@ -3,7 +3,7 @@ import os
 
 from flask import abort, flash, jsonify, redirect, render_template, request, session, url_for
 
-from uapp.core import auth, jobs, notifications, paths, plugin_manager, system_updates
+from uapp.core import auth, jobs, notifications, paths, plugin_action, plugin_manager, system_updates
 from uapp.core.web.security import check_csrf, current_user, login_required, safe_next
 
 
@@ -156,7 +156,40 @@ def register(app):
                 "load_error": app.config["PLUGIN_LOAD_ERRORS"].get(pid),
                 "tasks": [f"{t['command']} ({t['schedule']})" for t in m.tasks],
             })
-        return render_template("plugins.html", rows=rows, problems=plugin_manager.problems())
+        st = plugin_action.get_status()
+        running = plugin_action.is_running()
+        if st.get("state") == "running" and not running:
+            st = {**st, "state": "failed", "message": "The action stopped unexpectedly. See the log below."}
+        return render_template("plugins.html", rows=rows, problems=plugin_manager.problems(), action_status=st,
+                               action_running=running, action_log=plugin_action.get_log(),
+                               sudo_group=system_updates.SUDO_GROUP)
+
+    @app.route("/plugins/status")
+    @login_required
+    def plugin_action_status():
+        st = plugin_action.get_status()
+        running = plugin_action.is_running()
+        if st.get("state") == "running" and not running:
+            st = {**st, "state": "failed", "message": "The action stopped unexpectedly. See the log below."}
+        return jsonify({"state": st.get("state", "idle"), "running": running})
+
+    @app.route("/plugins/<plugin_id>/action", methods=["POST"])
+    @login_required
+    def plugin_action_route(plugin_id):
+        check_csrf()
+        action = request.form.get("action", "")
+        username = request.form.get("sudo_username", "")
+        password = request.form.get("sudo_password", "")
+        try:
+            system_updates.verify_step_up_credentials(username, password)
+        except system_updates.StepUpAuthError as exc:
+            flash(str(exc), "error")
+            return redirect(url_for("plugins_page"))
+        finally:
+            password = None  # noqa: F841
+        ok, message = plugin_action.request_action(action, plugin_id, current_user(), username.strip())
+        flash(message, "success" if ok else "error")
+        return redirect(url_for("plugins_page"))
 
     # ------------------------------------------------------------------ logs
     @app.route("/logs")

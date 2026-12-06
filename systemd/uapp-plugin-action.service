@@ -1,0 +1,23 @@
+[Unit]
+Description=Utility Appliance - Enable, disable or upgrade a plugin (requested from the web UI)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Environment=PYTHONPATH=/opt/uapp
+Environment=UAPP_HOME=/opt/uapp
+# The code directory is root-owned and must stay clean; also keeps root from writing .pyc files next to it.
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/uapp/venv/bin/python -m uapp.core.plugin_action
+# Enabling a plugin runs dnf and pip, which can be slow on a poor link.
+TimeoutStartSec=30min
+
+# Intentionally minimal sandboxing, for the same reason as uapp-updates.service: installing packages
+# fundamentally needs full root. What limits this unit is WHO may start it and WHAT it will do:
+#   - only the unprivileged 'uapp' account, via one exact sudoers line (iso-build/sudoers.d/uapp-updates);
+#   - it takes no arguments from the caller. It reads /run/uapp/plugin-request.json and re-validates it
+#     from scratch (regular file, owner, size, action whitelist, plugin must exist under /opt/uapp);
+#   - the web UI additionally requires a Linux sudo-user's password (PAM) before it will queue a request.
+# See uapp/core/plugin_action.py for the full trust discussion.

@@ -2,7 +2,7 @@
 {% block title %}Dashboard{% endblock %}
 {% block content %}
 <h1>Dashboard</h1>
-<p class="subtitle">One card per enabled plugin. Install more from the command line: <span class="mono">sudo uappctl plugin list</span></p>
+<p class="subtitle">One card per enabled plugin. Add or remove them on the <a href="{{ url_for('plugins_page') }}">Plugins</a> page.</p>
 
 {% for pid, err in load_errors.items() %}
 <div class="flash flash-error">Plugin <strong>{{ pid }}</strong> failed to load and is unavailable: <span class="mono">{{ err }}</span></div>
@@ -30,9 +30,9 @@
 <div class="card">
   <h2 style="margin-top:0;">No plugins enabled yet</h2>
   {% if any_available %}
-  <p>Enable the ones you need on the appliance console, then reload this page:</p>
-  <p class="mono">sudo uappctl plugin enable pa-acme</p>
-  <p><a href="{{ url_for('plugins_page') }}">See available plugins &rarr;</a></p>
+  <p>Choose what this appliance should do on the Plugins page. Each one installs what it needs when you enable it.</p>
+  <p><a class="btn" href="{{ url_for('plugins_page') }}">Open Plugins</a></p>
+  <p class="helptext">From the console instead: <span class="mono">sudo uappctl plugin enable pa-acme</span></p>
   {% else %}
   <p>No plugins were found on this appliance.</p>
   {% endif %}

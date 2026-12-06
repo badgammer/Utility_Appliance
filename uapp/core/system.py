@@ -123,7 +123,9 @@ def chown_service(path: str, recursive: bool = False) -> None:
             targets += [os.path.join(root, n) for n in dirs + files]
     for t in targets:
         try:
-            os.chown(t, uid, gid)
+            # lchown: never follow a symlink. These trees are owned by the (less trusted) service
+            # account, so a planted link must not make root re-own something it points at.
+            os.lchown(t, uid, gid)
         except OSError:
             pass
 
@@ -131,6 +133,8 @@ def chown_service(path: str, recursive: bool = False) -> None:
 def ensure_dir(path: str, mode: int = 0o700) -> None:
     if dry_run():
         return
+    if os.path.islink(path):
+        raise SystemError_(f"{path} is a symbolic link; refusing to use it (remove it and retry).")
     os.makedirs(path, exist_ok=True)
     try:
         os.chmod(path, mode)

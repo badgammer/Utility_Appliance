@@ -86,5 +86,5 @@ def test_notify_test_reports_failure(capsys):
 
 def test_wrapper_script_runs_with_the_appliance_python():
     env = dict(os.environ, UAPP_HOME=ROOT)
-    r = subprocess.run([os.path.join(ROOT, "bin", "uappctl"), "plugin", "list"], env=env, capture_output=True, text=True)
+    r = subprocess.run(["bash", os.path.join(ROOT, "bin", "uappctl"), "plugin", "list"], env=env, capture_output=True, text=True)
     assert r.returncode == 0 and "pa-acme" in r.stdout, r.stderr

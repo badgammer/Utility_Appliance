@@ -62,13 +62,39 @@ commands run on a schedule. See `PLUGINS.md`.
 - `uapp-web.service` does not set `NoNewPrivileges` because the System Updates page needs PAM
   (setuid helper) and `sudo`. This is unchanged from the standalone appliance and documented in the unit.
 
+## Enabling a plugin from the web UI
+
+```
+ browser --(Linux sudo-user password, PAM)--> uapp-web (user 'uapp')
+    writes /run/uapp/plugin-request.json   {"action": "enable", "plugin": "pa-acme", ...}
+    sudo -n systemctl start --no-block uapp-plugin-action.service      (one exact sudoers line)
+                                                    |
+                          uapp-plugin-action.service (root, oneshot) -- python -m uapp.core.plugin_action
+                             re-validates the request, runs plugin_manager.enable/disable/upgrade,
+                             writes /run/uapp/system/plugin-action{.log,-status.json}
+ browser polls /plugins/status and reloads when the run ends (the web UI restarts at the end of an enable)
+```
+
+The sudoers rule cannot take a plugin name (no wildcards), so the unit takes no arguments: it reads the
+request file and treats it as hostile input (regular file opened with `O_NOFOLLOW`, owned by root or the
+service account, under 4 KB, JSON, action in {enable, disable, upgrade}, plugin id must be one the appliance
+itself discovered under `/opt/uapp`). Nothing from the request reaches a shell.
+
+What the password prompt protects: someone with only a logged-in browser session. What it does not:
+a compromised web process, which could write the request and call the sudoers rule itself. That is the
+same trust level as System Updates and as `sudo uappctl`. The runner therefore also refuses to run if the
+plugin's directories contain a symbolic link, and the shared file helpers never follow links
+(`lchown`, `O_NOFOLLOW`), so a planted link cannot point root at an arbitrary file.
+
 ## Known limits in phase 0
 
 - Background renewals started from the web UI are still detached subprocesses with lock files
   (`uapp.core.jobs`). The seam is in place: phase 1 replaces it with a worker and a SQLite queue
   without touching plugin code.
-- Plugins are enabled and disabled from the console only. The web UI shows their state and the exact
-  command to run; it does not run root operations itself.
+- The web UI enables, disables and upgrades built-in plugins by the same pattern as System Updates (see
+  "Enabling a plugin from the web UI" above). `uapp-plugin-action.service` does not set `UAPP_PLUGIN_PATH`,
+  so root never loads code from outside `/opt/uapp` on that path: manage site-local plugins with
+  `sudo uappctl`. There is no UI for `uninstall` or `--purge`; those stay on the console on purpose.
 - `plugin upgrade` re-applies a plugin when its code changed; there are no data-migration helpers beyond the
   plugin's own `upgrade(ctx, from_version)` hook.
 

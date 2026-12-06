@@ -22,3 +22,8 @@ uapp ALL=(root) NOPASSWD: /usr/bin/systemctl start uapp-updates.service
 uapp ALL=(root) NOPASSWD: /usr/bin/systemctl is-active uapp-check-updates.service
 uapp ALL=(root) NOPASSWD: /usr/bin/systemctl is-active uapp-updates.service
 uapp ALL=(root) NOPASSWD: /usr/bin/systemctl start uapp-reboot.service
+
+# Plugins page: enable / disable / upgrade a plugin. The unit takes NO arguments from the caller; it reads
+# a request file and validates it itself (uapp/core/plugin_action.py). This line must stay in step with
+# plugin_action.START_ARGV (a test compares them).
+uapp ALL=(root) NOPASSWD: /usr/bin/systemctl start --no-block uapp-plugin-action.service

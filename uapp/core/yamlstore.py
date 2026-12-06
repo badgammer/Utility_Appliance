@@ -45,7 +45,8 @@ def save(path: str, data: dict, backup: bool = True) -> None:
     path = os.path.abspath(path)
     parent = os.path.dirname(path)
     os.makedirs(parent, exist_ok=True)
-    with open(path + ".lock", "w") as lock_f:
+    lock_fd = os.open(path + ".lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(lock_fd, "w") as lock_f:
         fcntl.flock(lock_f, fcntl.LOCK_EX)
         try:
             if backup and os.path.exists(path):
@@ -56,9 +57,11 @@ def save(path: str, data: dict, backup: bool = True) -> None:
                 shutil.copy2(path, os.path.join(bdir, f"{base}-{stamp}.yaml"))
                 _prune(bdir, base + "-", KEEP_BACKUPS)
             tmp = path + ".tmp"
-            with open(tmp, "w") as f:
+            if os.path.lexists(tmp):
+                os.unlink(tmp)          # never write through a stale or planted link
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "w") as f:
                 yaml.safe_dump(data, f, default_flow_style=False, sort_keys=False)
-            os.chmod(tmp, 0o600)
             os.replace(tmp, path)
         finally:
             fcntl.flock(lock_f, fcntl.LOCK_UN)

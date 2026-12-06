@@ -6,7 +6,7 @@
 #     sudo uappctl plugin enable <id>        # e.g. pa-acme
 #
 # Usage (as root, from a checkout of this repository):
-#     sudo ./install.sh
+#     sudo bash ./install.sh
 #
 # What it does, in order:
 #   1. OS packages the core needs (python3, openssl, git)
@@ -63,8 +63,14 @@ else
        -exec cp -r {} "$HOME_DIR"/ \;
 fi
 # The sudoers source is needed at install time below, so it is read from SRC_DIR, not HOME_DIR.
-chmod +x "$HOME_DIR"/bin/uappctl "$HOME_DIR"/libexec/*.sh \
-         "$HOME_DIR"/uapp/plugins/*/scripts/*.sh 2>/dev/null || true
+# A checkout made on Windows (or a zip) loses the executable bit and may carry CRLF line endings,
+# either of which makes these fail with "command not found" / "bad interpreter". Fix both here so the
+# installer works no matter how the source arrived.
+for f in "$HOME_DIR"/bin/uappctl "$HOME_DIR"/libexec/*.sh "$HOME_DIR"/uapp/plugins/*/scripts/*.sh; do
+  [ -f "$f" ] || continue
+  sed -i 's/\r$//' "$f"
+  chmod +x "$f"
+done
 
 log "Creating the Python virtual environment and installing core requirements..."
 [ -d "$HOME_DIR/venv" ] || python3 -m venv "$HOME_DIR/venv"
@@ -94,12 +100,17 @@ log "Generating a self-signed TLS certificate for the web UI (if not already pre
 sudo -u "$SERVICE_USER" env UAPP_ETC="$ETC_DIR" "$HOME_DIR/libexec/generate-selfsigned-cert.sh" "$(hostname -f 2>/dev/null || hostname)"
 
 log "Installing systemd units..."
-install -m 0644 "$SRC_DIR"/systemd/uapp-*.service /etc/systemd/system/
+for unit in "$SRC_DIR"/systemd/uapp-*.service; do
+  sed 's/\r$//' "$unit" > "/etc/systemd/system/$(basename "$unit")"
+  chmod 0644 "/etc/systemd/system/$(basename "$unit")"
+done
 [ "$SYSTEMD_UP" -eq 1 ] && systemctl daemon-reload
 
-log "Installing the sudoers rule for the System Updates page..."
+log "Installing the sudoers rule for the System Updates and Plugins pages..."
 SUDOERS_DST="/etc/sudoers.d/uapp-updates"
-install -m 0440 -o root -g root "$SRC_DIR/iso-build/sudoers.d/uapp-updates" "$SUDOERS_DST"
+sed 's/\r$//' "$SRC_DIR/iso-build/sudoers.d/uapp-updates" > "$SUDOERS_DST"
+chown root:root "$SUDOERS_DST"
+chmod 0440 "$SUDOERS_DST"
 if command -v visudo >/dev/null 2>&1 && ! visudo -c -f "$SUDOERS_DST" >/dev/null; then
   echo "ERROR: $SUDOERS_DST failed validation -- removing it. The System Updates page will not work." >&2
   rm -f "$SUDOERS_DST"
@@ -114,7 +125,16 @@ else
 fi
 
 log "Installing the uappctl command..."
-ln -sf "$HOME_DIR/bin/uappctl" /usr/local/bin/uappctl
+# /usr/sbin, NOT /usr/local/bin: on Rocky/RHEL sudo resets PATH to a secure_path that does not include
+# /usr/local/bin, so "sudo uappctl ..." would say "command not found" for a link placed there.
+ln -sf "$HOME_DIR/bin/uappctl" /usr/sbin/uappctl
+[ -L /usr/local/bin/uappctl ] && rm -f /usr/local/bin/uappctl
+# Prove it resolves the way sudo will see it (a minimal PATH), and that it runs.
+if ! env -i PATH=/sbin:/bin:/usr/sbin:/usr/bin sh -c 'command -v uappctl >/dev/null'; then
+  echo "ERROR: uappctl is not resolvable on sudo's default PATH. Use: sudo $HOME_DIR/bin/uappctl ..." >&2
+elif ! /usr/sbin/uappctl plugin list >/dev/null 2>&1; then
+  echo "WARNING: 'uappctl plugin list' failed. Run it by hand to see the error." >&2
+fi
 
 log "Enabling the web UI service..."
 systemctl enable uapp-web.service
@@ -139,7 +159,7 @@ cat <<DONE
  Utility appliance core installed.
 
    Web UI:   https://$(hostname -I 2>/dev/null | awk '{print $1}'):8443/   (first visit creates the admin account)
-   Plugins:  sudo uappctl plugin list
+   Plugins:  open the web UI > Plugins and click Enable (asks for a Linux sudo-user password), or
              sudo uappctl plugin enable pa-acme
 
  Coming from a standalone PA-LE-APP appliance? After enabling pa-acme:

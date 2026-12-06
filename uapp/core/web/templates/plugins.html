@@ -2,11 +2,30 @@
 {% block title %}Plugins{% endblock %}
 {% block content %}
 <h1>Plugins</h1>
-<p class="subtitle">Plugins are enabled and disabled from the appliance console (they install packages and system services, which needs root).</p>
+<p class="subtitle">Enable only what this appliance needs. Enabling installs packages and system services, so each action asks for the username and password of a Linux account in the <span class="mono">{{ sudo_group }}</span> group (the same check as System Updates).</p>
 
 {% for pkg, probs in problems.items() %}
 <div class="flash flash-error">Plugin package <strong>{{ pkg }}</strong> was skipped: {{ probs|join('; ') }}</div>
 {% endfor %}
+
+{% if action_status.state and action_status.state != 'idle' or action_running %}
+<div class="card" id="action-card">
+  <h2 style="margin-top:0;">
+    {% if action_running %}Working: {{ action_status.action or 'plugin action' }} {{ action_status.plugin }}&hellip;
+    {% elif action_status.state == 'ok' %}Finished: {{ action_status.action }} {{ action_status.plugin }}
+      <span class="badge badge-ok">succeeded</span>
+    {% else %}Last action: {{ action_status.action }} {{ action_status.plugin }}
+      <span class="badge badge-err">failed</span>{% endif %}
+  </h2>
+  {% if action_running %}
+    <p class="helptext">This can take a few minutes (it may install packages). The page refreshes when it is done. The web UI restarts at the end of an enable or disable, so a brief blank page is normal.</p>
+  {% elif action_status.state == 'failed' and action_status.message %}
+    <div class="flash flash-error">{{ action_status.message }}</div>
+    <p class="helptext">Fix the cause and click the same button again: enabling is safe to repeat.</p>
+  {% endif %}
+  <div class="log-box">{{ action_log or '(no output yet)' }}</div>
+</div>
+{% endif %}
 
 <table>
   <tr><th>Plugin</th><th>Status</th><th>Details</th></tr>
@@ -34,14 +53,52 @@
       {% if r.enabled and r.health and r.health.detail %}<div class="helptext">{{ r.health.detail }}</div>{% endif %}
       {% if r.tasks %}<div class="helptext">Scheduled: {{ r.tasks|join(', ') }}</div>{% endif %}
       {% if r.m.ports %}<div class="helptext">Opens: {{ r.m.ports|join(', ') }}</div>{% endif %}
-      {% if r.enabled and r.m.version != r.installed_version %}
-        <div class="helptext">Installed {{ r.installed_version }}, code is {{ r.m.version }}: run <span class="mono">sudo uappctl plugin upgrade {{ r.m.id }}</span></div>
+      {% if r.m.requires.os_packages or r.m.requires.python %}
+        <div class="helptext">Installs: {{ (r.m.requires.os_packages or [])|join(', ') }}{% if r.m.requires.os_packages and r.m.requires.python %}; {% endif %}{{ (r.m.requires.python or [])|join(', ') }}</div>
       {% endif %}
-      <div class="helptext mono">
-        {% if r.enabled %}sudo uappctl plugin disable {{ r.m.id }}{% else %}sudo uappctl plugin enable {{ r.m.id }}{% endif %}
-      </div>
+      {% set needs_upgrade = r.enabled and r.m.version != r.installed_version %}
+      {% if needs_upgrade %}
+        <div class="helptext">Installed {{ r.installed_version }}, code is {{ r.m.version }}: use Upgrade.</div>
+      {% endif %}
+
+      <details style="margin-top:10px;">
+        <summary class="helptext" style="cursor:pointer;">{% if r.enabled %}Disable{% if needs_upgrade %} / upgrade{% endif %}{% else %}Enable{% endif %} this plugin&hellip;</summary>
+        <form method="post" action="{{ url_for('plugin_action_route', plugin_id=r.m.id) }}" style="margin-top:8px;"
+              {% if r.enabled %}onsubmit="return event.submitter && event.submitter.value !== 'disable' || confirm('Disable {{ r.m.id }}? Its scheduled tasks stop and its menu entry goes away. Its configuration is kept.');"{% endif %}>
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+          <label for="u-{{ r.m.id }}">Linux username (must be in the {{ sudo_group }} group)</label>
+          <input type="text" id="u-{{ r.m.id }}" name="sudo_username" autocomplete="off" required>
+          <label for="p-{{ r.m.id }}">Linux password</label>
+          <input type="password" id="p-{{ r.m.id }}" name="sudo_password" autocomplete="off" required>
+          <div class="form-actions">
+            {% if not r.enabled %}
+              <button type="submit" name="action" value="enable" class="btn" {% if action_running %}disabled{% endif %}>Enable {{ r.m.id }}</button>
+            {% else %}
+              {% if needs_upgrade %}<button type="submit" name="action" value="upgrade" class="btn" {% if action_running %}disabled{% endif %}>Upgrade</button>{% endif %}
+              <button type="submit" name="action" value="disable" class="btn btn-danger" {% if action_running %}disabled{% endif %}>Disable</button>
+            {% endif %}
+          </div>
+        </form>
+      </details>
+      <div class="helptext mono" style="margin-top:6px;">or on the console: {% if r.enabled %}sudo uappctl plugin disable {{ r.m.id }}{% else %}sudo uappctl plugin enable {{ r.m.id }}{% endif %}</div>
     </td>
   </tr>
   {% endfor %}
 </table>
+
+<script>
+(function () {
+  var running = {{ 'true' if action_running else 'false' }};
+  if (!running) { return; }
+  // Poll until the action finishes, then reload. Fetch errors are expected while the web UI restarts
+  // at the end of an enable/disable, so keep trying quietly.
+  function poll() {
+    fetch({{ url_for('plugin_action_status')|tojson }}, {credentials: 'same-origin', cache: 'no-store'})
+      .then(function (r) { return r.ok ? r.json() : Promise.reject(); })
+      .then(function (d) { if (d.running) { setTimeout(poll, 2000); } else { location.reload(); } })
+      .catch(function () { setTimeout(poll, 2500); });
+  }
+  setTimeout(poll, 2000);
+})();
+</script>
 {% endblock %}

@@ -4,7 +4,8 @@ A small Rocky Linux 10 appliance with a web UI and a plugin system. You install 
 enable only the plugins a given customer needs:
 
 ```
-sudo ./install.sh                      # core: web UI, accounts, email alerts, plugin manager
+sudo bash ./install.sh                 # core: web UI, accounts, email alerts, plugin manager
+# then either: web UI > Plugins > Enable (asks for a Linux sudo-user password), or on the console:
 sudo uappctl plugin list
 sudo uappctl plugin enable pa-acme     # Let's Encrypt certificates -> Palo Alto / IIS
 ```
@@ -22,7 +23,7 @@ See `docs/ARCHITECTURE.md` for the design, `docs/PLUGINS.md` for writing a plugi
 ## What this repository does and does not give you yet
 
 Phase 0 proves the plugin contract on code that already worked in production. Everything that was
-testable without a real appliance is covered by the test suite (`pytest`, 135 tests). Things that
+testable without a real appliance is covered by the test suite (`pytest`, 176 tests). Things that
 **have not been run** and need a first pass on a real host:
 
 - `install.sh` on Rocky Linux 10 (syntax-checked only), including the kickstart and the ISO builder
@@ -31,6 +32,14 @@ testable without a real appliance is covered by the test suite (`pytest`, 135 te
   records those commands instead of executing them; `uappctl --dry-run plugin enable pa-acme` shows exactly what would run)
 - a real certificate issuance and a real Palo Alto / IIS deployment through the moved code
   (the provider code is unchanged and its original tests pass, but it has not talked to a live firewall from this layout)
+
+## If something fails on the first run
+
+| Symptom | Cause and fix |
+|---|---|
+| `sudo: uappctl: command not found` | `sudo` on Rocky/RHEL ignores your PATH and uses its own `secure_path`, which does not include `/usr/local/bin`. `install.sh` now links the command into `/usr/sbin`. On a host installed earlier: `sudo ln -sf /opt/uapp/bin/uappctl /usr/sbin/uappctl`, or just run `sudo /opt/uapp/bin/uappctl plugin list`. |
+| `$'\r': command not found`, `bad interpreter: ...^M` | The files have Windows line endings (a Windows checkout or zip). `.gitattributes` now forces LF for scripts. On the host: `sed -i 's/\r$//' install.sh`, then `sudo bash ./install.sh`; the installer fixes the other scripts itself. |
+| Plugins page says it could not start the action (`a password is required`) | The host has the old sudoers rule. Re-run `sudo bash ./install.sh` from the current source to install the new unit and rule. |
 
 ## Rocky Linux 10 notes
 

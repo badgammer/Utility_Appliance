@@ -275,7 +275,7 @@ def test_ownership_is_handed_to_the_service_account_after_root_hooks(demo, monke
     monkeypatch.setattr(pwd, "getpwnam", lambda n: type("P", (), {"pw_uid": 4242})())
     monkeypatch.setattr(grp, "getgrnam", lambda n: type("G", (), {"gr_gid": 4343})())
     chowned = []
-    monkeypatch.setattr(os, "chown", lambda p, u, g: chowned.append((p, u, g)))
+    monkeypatch.setattr(os, "lchown", lambda p, u, g: chowned.append((p, u, g)))
     pm._fix_ownership(ctx)
     paths_done = {p for p, _, _ in chowned}
     assert ctx.etc_dir in paths_done and ctx.config_path() in paths_done and ctx.config_path() + ".lock" in paths_done

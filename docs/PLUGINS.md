@@ -98,6 +98,13 @@ Declare events in the manifest, then call `ctx.notify("device_down", key="router
 From a shell script or another process: `python -m uapp notify event ping-monitor.device_down --key router-1`
 (always exits 0, so it can never fail the script that calls it).
 
+## Enable / disable from the web UI
+
+The Plugins page runs `enable`, `disable` and `upgrade` for you, after a Linux sudo-user password check.
+Your plugin needs nothing extra for this: the page builds its buttons from the manifest and the runner calls the
+same lifecycle code as `uappctl`. Keep `install()` idempotent and quick to fail with a clear message: whatever
+it raises is shown to the operator on the page (and the full log is kept in `/run/uapp/system/plugin-action.log`).
+
 ## Running things
 
 `uappctl run <id> <command> [args]` is what timers execute, so test a scheduled command by running it by hand.
