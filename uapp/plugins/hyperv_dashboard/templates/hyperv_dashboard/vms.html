@@ -1,0 +1,54 @@
+{% extends "base.html" %}
+{% from "hyperv_dashboard/_macros.html" import badge, load_bar, pager %}
+{% block title %}Hyper-V VMs{% endblock %}
+{% block content %}
+<h1>Virtual machines</h1>
+{% set active_tab = "vms" %}{% include "hyperv_dashboard/_subnav.html" %}
+<form method="get" class="filters">
+  <input type="text" name="q" value="{{ f.q }}" placeholder="Name, IP address or host" style="width:220px" aria-label="Search VMs">
+  <select name="state" aria-label="State">
+    <option value="">any state</option>
+    {% for v, l in [('running', 'running'), ('off', 'off'), ('other', 'paused, saved or other'), ('critical', 'critical')] %}<option value="{{ v }}" {{ 'selected' if f.state == v }}>{{ l }}</option>{% endfor %}
+  </select>
+  <select name="cluster" aria-label="Cluster">
+    <option value="">any cluster</option>
+    {% for c in clusters %}<option value="{{ c.cluster_id }}" {{ 'selected' if f.cluster == c.cluster_id }}>{{ c.name }}</option>{% endfor %}
+  </select>
+  <select name="host" aria-label="Host">
+    <option value="">any host</option>
+    {% for h in hosts %}<option value="{{ h.host_id }}" {{ 'selected' if f.host == h.host_id }}>{{ h.name }}</option>{% endfor %}
+  </select>
+  <select name="flag" aria-label="Flag">
+    <option value="">no flag filter</option>
+    {% for v, l in [('checkpoints', 'has checkpoints'), ('hidden', 'hidden checkpoint chain'), ('split', 'files on several volumes'), ('unknown_ip', 'running, no IP address known')] %}<option value="{{ v }}" {{ 'selected' if f.flag == v }}>{{ l }}</option>{% endfor %}
+  </select>
+  <select name="sort" aria-label="Sort">
+    {% for v, l in [('name', 'by name'), ('host', 'by host'), ('state', 'by state'), ('cpu', 'busiest CPU first'), ('mem', 'most memory first'), ('uptime', 'longest uptime first'), ('ip', 'by IP address')] %}<option value="{{ v }}" {{ 'selected' if (f.sort or 'name') == v }}>{{ l }}</option>{% endfor %}
+  </select>
+  <button class="btn btn-small" type="submit">Filter</button>
+  <label style="display:inline;margin:0 0 0 8px"><input type="checkbox" id="hv-live-toggle" checked> Live</label>
+</form>
+<div id="hv-live">
+<p class="muted small">{{ total }} VM(s){% if f.q or f.state or f.host or f.cluster or f.flag %} match{% endif %}.</p>
+<table>
+  <tr><th>VM</th><th>State</th><th>Host</th><th>vCPU</th><th>CPU</th><th>Memory</th><th>Uptime</th><th>IP</th><th>Flags</th></tr>
+  {% for v in vms %}
+  <tr>
+    <td><a href="{{ url_for('.vm_page', vm_id=v.vm_id) }}">{{ v.name }}</a></td>
+    <td>{{ badge(v.state, hv_vm_css(v.state)) }}{% if v.cluster_group_state in ('Failed', 'PartialOnline') %}<br><span class="muted small">cluster: {{ v.cluster_group_state }}</span>{% endif %}</td>
+    <td>{% if v.host_id %}<a href="{{ url_for('.host_page', host_id=v.host_id) }}">{{ v.host_name }}</a>{% else %}-{% endif %}</td>
+    <td>{{ v.cpu_count if v.cpu_count is not none else '-' }}</td>
+    <td style="min-width:150px">{% if v.state == 'Running' %}{{ load_bar(v.cpu_pct) }}<span class="small">{{ v.cpu_pct|hv_pct }}</span> {{ hv_spark(spark.get(v.vm_id, []), width=60, height=16, ymax=100, unit='%') }}{% else %}<span class="muted">-</span>{% endif %}</td>
+    <td class="small">{% if v.state == 'Running' %}{{ v.memory_assigned_mb|hv_mb }}{% if v.memory_demand_mb %}<br><span class="muted">demand {{ v.memory_demand_mb|hv_mb }}</span>{% endif %}{% else %}-{% endif %}</td>
+    <td>{{ v.uptime_seconds|hv_dur if v.state == 'Running' else '-' }}</td>
+    <td class="mono small">{{ v.primary_ip or '' }}</td>
+    <td class="small">{% if v.checkpoint_count %}{{ v.checkpoint_count }} checkpoint(s){% endif %}{% if v.hidden_chain %}<br><span class="badge badge-warn">hidden chain</span>{% endif %}{% if v.split_storage %}<br>several volumes{% endif %}</td>
+  </tr>
+  {% else %}
+  <tr><td colspan="9">No VMs match.</td></tr>
+  {% endfor %}
+</table>
+{{ pager('.vms_page', page, total, per_page, {'q': f.q, 'state': f.state, 'host': f.host, 'cluster': f.cluster, 'flag': f.flag, 'sort': f.sort}) }}
+</div>
+{% include "hyperv_dashboard/_live.html" %}
+{% endblock %}

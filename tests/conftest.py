@@ -79,3 +79,21 @@ def rl_conn(rl_ctx):
     c = spool.connect(rl_ctx)
     yield c
     c.close()
+
+
+# ------------------------------------------------------------------ hyperv-dashboard helpers
+@pytest.fixture
+def hv_ctx():
+    "The hyperv-dashboard plugin's context (private dirs created, like the real service would have them)."
+    from uapp.core import plugin_manager
+    ctx = plugin_manager.context("hyperv-dashboard")
+    ctx.ensure_dirs()
+    return ctx
+
+
+@pytest.fixture
+def hv_conn(hv_ctx):
+    from uapp.plugins.hyperv_dashboard import db
+    c = db.connect(hv_ctx)
+    yield c
+    c.close()

@@ -1,0 +1,22 @@
+{# Refreshes the element with id="hv-live" in place every 10 seconds (the page around it, including any form, is left alone). #}
+<script>
+(function () {
+  var box = document.getElementById('hv-live');
+  if (!box) { return; }
+  var key = 'hv-live', on = localStorage.getItem(key) !== 'off', toggle = document.getElementById('hv-live-toggle');
+  if (toggle) {
+    toggle.checked = on;
+    toggle.addEventListener('change', function () { on = toggle.checked; localStorage.setItem(key, on ? 'on' : 'off'); });
+  }
+  setInterval(function () {
+    if (!on || document.hidden) { return; }
+    fetch(location.href, { credentials: 'same-origin', headers: { 'X-HV-Live': '1' } })
+      .then(function (r) { return r.ok ? r.text() : null; })
+      .then(function (t) {
+        if (!t) { return; }
+        var fresh = new DOMParser().parseFromString(t, 'text/html').getElementById('hv-live');
+        if (fresh) { box.innerHTML = fresh.innerHTML; }
+      }).catch(function () {});
+  }, 10000);
+})();
+</script>

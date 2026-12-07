@@ -1,0 +1,15 @@
+@{
+    GUID            = 'e0a2a8d6-3b3f-4a78-8f0e-6a1d9c5b7f21'
+    Author          = 'HvDash'
+    Description     = 'Read-only HvDash collectors. No other commands are exposed.'
+    ModulesToImport = @('HvDash.Node')
+    VisibleFunctions = @(
+        'Get-HvDashHostState',
+        'Get-HvDashVmState',
+        'Get-HvDashClusterState',
+        'Get-HvDashStorageHealth',
+        'Get-HvDashVmInventory',
+        'Get-HvDashHostInfo',
+        'Get-HvDashVhdScan'
+    )
+}

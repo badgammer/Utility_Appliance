@@ -1,0 +1,83 @@
+{% extends "base.html" %}
+{% from "hyperv_dashboard/_macros.html" import badge %}
+{% block title %}Hyper-V nodes{% endblock %}
+{% block content %}
+<h1>Nodes</h1>
+{% set active_tab = "nodes" %}{% include "hyperv_dashboard/_subnav.html" %}
+{% macro num(key) %}
+  {% set lim = limits[key] %}
+  <div><label for="f-{{ key }}">{{ lim[3] }}</label><input type="number" id="f-{{ key }}" name="{{ key }}" value="{{ cfg[key] }}" min="{{ lim[0] }}" max="{{ lim[1] }}" style="max-width:140px"></div>
+{% endmacro %}
+
+{% if problem %}<div class="hv-note">{{ problem }}</div>{% endif %}
+<p class="muted">The collector signs in to a small locked-down endpoint on each Hyper-V host and asks it fixed, read-only questions. Nothing here can change a host. Install the endpoint first (<a href="{{ url_for('.nodekit') }}">download the node kit</a>, then follow its SETUP.md), then list the hosts and the account to sign in with.</p>
+
+{% if unlisted %}
+<div class="hv-note">The cluster reports hosts that are not in your list: <strong>{% for u in unlisted %}{{ u.name }}{% if not loop.last %}, {% endif %}{% endfor %}</strong>. Add them, or their VMs will be missing from the dashboard.</div>
+{% endif %}
+
+<form method="post" action="{{ url_for('.nodes_page') }}" autocomplete="off">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+  <div class="card">
+    <h3 style="margin-top:0">Hosts to poll</h3>
+    <label for="f-nodes">One per line, or separated by commas</label>
+    <textarea id="f-nodes" name="nodes" rows="6" spellcheck="false">{{ cfg.nodes|join('\n') }}</textarea>
+    <p class="helptext">List <strong>every</strong> node of each cluster, by its own computer name (HV01 or HV01.corp.example.com) and not by an alias such as the cluster name. A host that is not listed has no VMs shown, and disk findings are withheld for its cluster.</p>
+  </div>
+
+  <div class="card">
+    <h3 style="margin-top:0">How to connect</h3>
+    <div class="hv-grid-2">
+      <div><label for="f-username">Connect account</label><input type="text" id="f-username" name="username" value="{{ cfg.username }}" placeholder="CORP\svc-hvdash-conn"></div>
+      <div><label for="f-password">Password</label><input type="password" id="f-password" name="password" value="" autocomplete="new-password" placeholder="{{ 'saved; leave blank to keep it' if has_password else '' }}"></div>
+      <div><label for="f-endpoint">Endpoint name on the nodes</label><input type="text" id="f-endpoint" name="endpoint" value="{{ cfg.endpoint }}"></div>
+      <div><label for="f-auth">Sign-in method</label><select id="f-auth" name="auth">{% for a in auths %}<option value="{{ a }}" {{ 'selected' if cfg.auth == a }}>{{ a }}</option>{% endfor %}</select></div>
+      {{ num('port') }}
+      <div>
+        <div class="checkbox-row"><input type="checkbox" id="f-ssl" name="ssl" {{ 'checked' if cfg.ssl }}><label for="f-ssl">Use HTTPS (port 5986)</label></div>
+        <div class="checkbox-row"><input type="checkbox" id="f-verify" name="verify_tls" {{ 'checked' if cfg.verify_tls }}><label for="f-verify">Check the node's TLS certificate</label></div>
+      </div>
+      {{ num('connect_timeout') }}
+      {{ num('call_timeout') }}
+    </div>
+    <p class="helptext">The connect account should be an ordinary domain user that is only in the connect group the endpoint was installed with. It cannot log on to a host or run anything but the collectors. NTLM works from this Linux appliance with no extra setup; Kerberos needs the appliance to be configured for your realm. Plain HTTP (port 5985) still encrypts NTLM traffic at the message level, but HTTPS is better.</p>
+    <label for="f-ca">CA certificate to trust (optional, PEM)</label>
+    <textarea id="f-ca" name="ca_pem" rows="4" spellcheck="false" placeholder="-----BEGIN CERTIFICATE-----">{{ cfg.ca_pem }}</textarea>
+    <p class="helptext">If the nodes' WinRM certificates come from your own CA, paste its certificate here so they can be checked. Paste a certificate only, never a private key.</p>
+  </div>
+
+  <div class="card">
+    <h3 style="margin-top:0">How often</h3>
+    <div class="hv-grid-4" style="margin-bottom:0">{{ num('fast_interval') }}{{ num('cluster_interval') }}{{ num('storage_interval') }}{{ num('inventory_interval') }}{{ num('vhd_interval') }}</div>
+    <p class="helptext">Host and VM state is the live view, so it is polled often. The Collectors page shows how long each call really takes on your hosts; keep the interval well above that.</p>
+  </div>
+
+  <div class="card">
+    <h3 style="margin-top:0">When to raise alerts</h3>
+    <div class="hv-grid-4" style="margin-bottom:0">{{ num('csv_warn_pct') }}{{ num('csv_crit_pct') }}{{ num('wear_pct') }}{{ num('node_down_seconds') }}{{ num('redirected_minutes') }}{{ num('finding_hours') }}</div>
+  </div>
+
+  <div class="card">
+    <h3 style="margin-top:0">How long to keep history</h3>
+    <div class="hv-grid-4" style="margin-bottom:0">{{ num('raw_hours') }}{{ num('rollup_days') }}{{ num('run_days') }}</div>
+  </div>
+  <div class="form-actions"><button class="btn" type="submit">Save</button></div>
+</form>
+
+<h2>Try a node</h2>
+<p class="muted small">Signs in with the <em>saved</em> settings and asks for the host's state: this is the quickest way to find out whether the account, the endpoint and the network are right. From the console, <code>sudo uappctl run hyperv-dashboard poll</code> does the same for every collector and shows the timings.</p>
+<table>
+  <tr><th>Node</th><th>Last result</th><th></th></tr>
+  {% for n in nodes %}
+  <tr>
+    <td>{{ n.node }}{% if n.host_name and n.host_name|lower != n.node.split('.')[0]|lower %} <span class="muted small">reports itself as {{ n.host_name }}</span>{% endif %}</td>
+    <td>{% if not n.checked %}<span class="muted">not polled yet</span>{% elif n.reachable %}{{ badge('answering', 'ok') }} <span class="muted small">{{ n.last_ok|hv_ago }}</span>{% else %}{{ badge('unreachable', 'err') }} <span class="small">{{ n.last_error }}</span>{% endif %}</td>
+    <td><form method="post" action="{{ url_for('.node_test') }}" class="inline"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="node" value="{{ n.node }}"><button class="btn btn-secondary btn-small" type="submit">Test</button></form></td>
+  </tr>
+  {% else %}<tr><td colspan="3" class="muted">Save a node list first.</td></tr>{% endfor %}
+</table>
+
+<h2>The node kit</h2>
+<p>The PowerShell module and installer that go on each host. <a class="btn btn-secondary btn-small" href="{{ url_for('.nodekit') }}">Download HvDash-NodeKit.zip</a></p>
+<p class="muted small">Its SETUP.md walks through it: a connect group and account, a group-managed service account the endpoint runs as, and <code>Install-HvDashNode.ps1</code> on each host (use <code>-WhatIf</code> first). Re-run the installer from this appliance's current kit after an update: the plugin and the module are versioned together.</p>
+{% endblock %}

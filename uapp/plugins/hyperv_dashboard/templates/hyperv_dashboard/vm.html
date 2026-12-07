@@ -1,0 +1,70 @@
+{% extends "base.html" %}
+{% from "hyperv_dashboard/_macros.html" import badge, sev, range_links %}
+{% block title %}{{ v.name }}{% endblock %}
+{% block content %}
+<h1>{{ v.name }} {{ badge(v.state, hv_vm_css(v.state)) }}</h1>
+{% set active_tab = "vms" %}{% include "hyperv_dashboard/_subnav.html" %}
+<p class="muted"><a href="{{ url_for('.vms_page') }}">&larr; All VMs</a> &middot; {{ v.cluster_name }}{% if v.removed_at %} &middot; <strong>no longer reported</strong> (since {{ v.removed_at|hv_ago }}){% endif %}</p>
+{% for a in alerts %}<div class="flash flash-error">{{ sev(a.severity) }} {{ a.message }}</div>{% endfor %}
+
+<div class="hv-grid-2">
+  <div class="card">
+    <dl class="hv-kv">
+      <dt>Host</dt><dd>{% if v.host_id %}<a href="{{ url_for('.host_page', host_id=v.host_id) }}">{{ v.host_name }}</a>{% else %}-{% endif %}</dd>
+      <dt>Generation</dt><dd>{{ v.generation or '-' }}</dd>
+      <dt>vCPUs</dt><dd>{{ v.cpu_count if v.cpu_count is not none else '-' }}</dd>
+      <dt>Memory</dt><dd>{{ v.memory_assigned_mb|hv_mb }}{% if v.dynamic_memory %} (dynamic, demand {{ v.memory_demand_mb|hv_mb }}){% endif %}</dd>
+      <dt>Uptime</dt><dd>{{ v.uptime_seconds|hv_dur if v.state == 'Running' else '-' }}</dd>
+      <dt>Integration services</dt><dd>{{ v.integration_state or '-' }}</dd>
+      <dt>Clustered</dt><dd>{% if v.is_clustered %}yes{% if v.cluster_group_state %}, cluster says {{ v.cluster_group_state }}{% endif %}{% else %}no{% endif %}</dd>
+      <dt>IP address</dt><dd class="mono">{{ v.primary_ip or '-' }}</dd>
+      <dt>Checkpoints</dt><dd>{{ v.checkpoint_count if v.checkpoint_count is not none else '-' }}</dd>
+      <dt>Configuration</dt><dd class="mono small">{{ v.config_path or '-' }}</dd>
+      <dt>Last report</dt><dd>{{ v.last_seen|hv_ago }}</dd>
+    </dl>
+  </div>
+  <div class="card">
+    <h3 style="margin-top:0">Findings</h3>
+    {% if v.hidden_chain %}<p><span class="badge badge-warn">hidden chain</span> {{ v.diff_files }} differencing disk file(s) are in this VM's disk chain but it has no checkpoints. This is usually what a failed or incomplete backup leaves behind. Merge it from Hyper-V Manager (Edit Disk, merge) once you know why it happened.</p>{% endif %}
+    {% if v.split_storage %}<p><span class="badge">several volumes</span> This VM's files are on more than one cluster volume.</p>{% endif %}
+    {% if not v.hidden_chain and not v.split_storage %}<p class="muted">Nothing to report.</p>{% endif %}
+  </div>
+</div>
+
+<h2>Load</h2>
+{{ range_links('.vm_page', rkey, ranges, 'vm_id', v.vm_id) }}
+<div class="hv-grid-2">
+  {{ hv_chart(cpu, ymax=100, unit='%', title='CPU') }}
+  {{ hv_chart(assigned, unit='MB', title='Memory assigned') }}
+</div>
+{% if v.dynamic_memory %}{{ hv_chart(demand, unit='MB', title='Memory demand (what the guest asks for)') }}{% endif %}
+
+<h2>Disks</h2>
+<table>
+  <tr><th>Controller</th><th>Attached disk and the chain behind it</th><th>Volume</th></tr>
+  {% for d in disks %}
+  <tr>
+    <td class="small">{{ d.controller_type }} {{ d.controller_number }}:{{ d.controller_location }}</td>
+    <td>
+      <span class="mono small">{{ d.path }}</span>{% if d.is_pass_through %} <span class="badge">pass-through</span>{% endif %}
+      {% if d.chain|length > 1 %}
+      <ol class="hv-chain">
+        {% for c in d.chain %}<li><span class="mono">{{ c.path.rsplit('\\', 1)[-1] }}</span> {{ c.vhd_type or '' }}{% if c.file_size_bytes %} &middot; {{ c.file_size_bytes|hv_bytes }} on disk{% endif %}{% if c.is_readable == 0 %} &middot; <span class="badge badge-warn">unreadable</span> {{ c.read_error }}{% endif %}</li>{% endfor %}
+      </ol>
+      {% elif d.chain %}
+      <span class="muted small">{{ d.chain[0].vhd_type or '' }}{% if d.chain[0].size_bytes %} &middot; {{ d.chain[0].size_bytes|hv_bytes }} virtual, {{ d.chain[0].file_size_bytes|hv_bytes }} on disk{% endif %}</span>
+      {% endif %}
+    </td>
+    <td>{{ d.csv or '-' }}</td>
+  </tr>
+  {% else %}<tr><td colspan="3" class="muted">No disk information yet (the inventory runs {{ 'about once an hour' }}).</td></tr>{% endfor %}
+</table>
+
+{% if nics %}
+<h2>Network adapters</h2>
+<table>
+  <tr><th>Adapter</th><th>Virtual switch</th><th>VLAN</th><th>MAC</th><th>IP addresses</th></tr>
+  {% for n in nics %}<tr><td>{{ n.name }}</td><td>{{ n.vswitch_name or '-' }}</td><td>{{ n.vlan_id if n.vlan_id is not none else '-' }}</td><td class="mono small">{{ n.mac }}</td><td class="mono small">{{ n.ips|join(', ') or '-' }}</td></tr>{% endfor %}
+</table>
+{% endif %}
+{% endblock %}

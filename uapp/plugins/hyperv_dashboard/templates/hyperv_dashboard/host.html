@@ -1,0 +1,67 @@
+{% extends "base.html" %}
+{% from "hyperv_dashboard/_macros.html" import badge, sev, load_bar, range_links %}
+{% block title %}{{ h.name }}{% endblock %}
+{% block content %}
+<h1>{{ h.name }} {{ badge(h.status, h.css) }}</h1>
+{% set active_tab = "hosts" %}{% include "hyperv_dashboard/_subnav.html" %}
+<p class="muted"><a href="{{ url_for('.hosts_page') }}">&larr; All hosts</a> &middot; {{ h.cluster_name }}{% if not h.node %} &middot; not in the node list, so only what the cluster reports is shown{% endif %}</p>
+{% if h.status == 'unreachable' %}<div class="flash flash-error">Not answering since {{ h.node_last_ok|hv_ago }}: {{ h.node_error }}</div>{% endif %}
+{% for a in alerts %}<div class="flash flash-error">{{ sev(a.severity) }} {{ a.message }}</div>{% endfor %}
+
+<div class="hv-grid-2">
+  <div class="card">
+    <dl class="hv-kv">
+      <dt>Cluster state</dt><dd>{{ h.node_state or '-' }}{% if h.drain_status and h.drain_status != 'NotInitiated' %} (drain {{ h.drain_status }}){% endif %}</dd>
+      <dt>CPU now</dt><dd>{{ h.cpu_pct|hv_pct }}</dd>
+      <dt>Memory now</dt><dd>{{ h.mem_used_mb|hv_mb }} of {{ h.memory_total_mb|hv_mb }} ({{ h.mem_pct|hv_pct }})</dd>
+      <dt>Uptime</dt><dd>{{ h.uptime_seconds|hv_dur }}</dd>
+      <dt>VMs</dt><dd>{{ h.vms_running }} running of {{ h.vms }}</dd>
+      <dt>Last report</dt><dd>{{ h.last_seen|hv_ago }}</dd>
+    </dl>
+  </div>
+  <div class="card">
+    <dl class="hv-kv">
+      <dt>Name</dt><dd>{{ h.fqdn or h.name }}</dd>
+      <dt>Hardware</dt><dd>{{ h.manufacturer or '-' }} {{ h.model or '' }}</dd>
+      <dt>Serial</dt><dd class="mono">{{ h.serial or '-' }}</dd>
+      <dt>Logical CPUs</dt><dd>{{ h.logical_cpus or '-' }}</dd>
+      <dt>Operating system</dt><dd>{{ h.os_version or '-' }}</dd>
+    </dl>
+  </div>
+</div>
+
+<h2>Load</h2>
+{{ range_links('.host_page', rkey, ranges, 'host_id', h.host_id) }}
+<div class="hv-grid-2">
+  {{ hv_chart(cpu, ymax=100, unit='%', title='CPU') }}
+  {{ hv_chart(mem, ymax=100, unit='%', title='Memory in use') }}
+</div>
+
+<h2>VMs on this host</h2>
+<table>
+  <tr><th>VM</th><th>State</th><th>vCPUs</th><th>CPU</th><th>Memory</th><th>Uptime</th></tr>
+  {% for v in vms %}
+  <tr><td><a href="{{ url_for('.vm_page', vm_id=v.vm_id) }}">{{ v.name }}</a></td><td>{{ badge(v.state, hv_vm_css(v.state)) }}</td><td>{{ v.cpu_count }}</td>
+      <td style="min-width:120px">{{ load_bar(v.cpu_pct) }}<span class="small">{{ v.cpu_pct|hv_pct }}</span></td>
+      <td>{{ v.memory_assigned_mb|hv_mb }}</td><td>{{ v.uptime_seconds|hv_dur }}</td></tr>
+  {% else %}<tr><td colspan="6" class="muted">No VMs on this host.</td></tr>{% endfor %}
+</table>
+
+{% if nics %}
+<h2>Network adapters</h2>
+<table>
+  <tr><th>Name</th><th>Description</th><th>Status</th><th>Speed</th><th>MAC</th><th>Virtual switch</th></tr>
+  {% for n in nics %}<tr><td>{{ n.name }}{% if n.is_virtual %} <span class="muted small">virtual</span>{% endif %}</td><td class="small">{{ n.description }}</td>
+      <td>{{ n.status }}</td><td>{% if n.link_speed_bps %}{{ '%g' % (n.link_speed_bps / 1000000000) }} Gbps{% else %}-{% endif %}</td><td class="mono small">{{ n.mac }}</td><td>{{ n.vswitch_name or '' }}</td></tr>
+  {% endfor %}
+</table>
+{% endif %}
+
+{% if stats %}
+<h2>Collectors for this node</h2>
+<table>
+  <tr><th>Collector</th><th>Last</th><th>Average</th><th>OK / failed</th><th>Last error</th></tr>
+  {% for s in stats %}<tr><td>{{ s.collector }}{% if s.target %} <span class="muted small">{{ s.target }}</span>{% endif %}</td><td>{{ s.last_ms|hv_ms }}</td><td>{{ s.avg_ms|hv_ms }}</td><td>{{ s.ok_count }} / {{ s.fail_count }}</td><td class="small">{{ s.last_error or '' }}</td></tr>{% endfor %}
+</table>
+{% endif %}
+{% endblock %}

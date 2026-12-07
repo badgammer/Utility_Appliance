@@ -1,0 +1,310 @@
+"Web UI of the hyperv-dashboard plugin, mounted by the core at /p/hyperv-dashboard/ (login is enforced by the core)."
+import contextlib
+import csv
+import io
+import os
+import time
+import zipfile
+
+from flask import Blueprint, Response, abort, flash, redirect, render_template, request, url_for
+
+from uapp.core import plugin_manager, system
+from uapp.core.web.security import check_csrf, current_user, login_required
+from uapp.plugins.hyperv_dashboard import alerts, charts, config, fmt, history, queries, transport
+from uapp.plugins.hyperv_dashboard import db as hvdb
+from uapp.plugins.hyperv_dashboard.model import COLLECTORS
+
+PLUGIN_ID = "hyperv-dashboard"
+bp = Blueprint("hyperv_dashboard", __name__, template_folder="templates")
+KIT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "nodekit")
+RANGES = {"6h": 6, "24h": 24, "7d": 168, "30d": 720}
+
+for _name, _fn in (("hv_bytes", fmt.bytes_), ("hv_mb", fmt.mb), ("hv_pct", fmt.pct), ("hv_dur", fmt.duration), ("hv_ago", fmt.ago),
+                   ("hv_when", fmt.when), ("hv_ms", fmt.ms)):
+    bp.add_app_template_filter(_fn, _name)
+
+
+def _ctx():
+    return plugin_manager.context(PLUGIN_ID)
+
+
+@contextlib.contextmanager
+def _db():
+    conn = hvdb.connect(_ctx())
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+@bp.errorhandler(hvdb.HvError)
+def _unavailable(exc):
+    return render_template("hyperv_dashboard/error.html", message=str(exc)), 503
+
+
+@bp.app_template_global("hv_spark")
+def _spark(points, **kw):
+    return charts.spark(points, **kw)
+
+
+@bp.app_template_global("hv_chart")
+def _chart(points, **kw):
+    return charts.chart(points, **kw)
+
+
+@bp.context_processor
+def _nav():
+    """Counts for the tabs. A broken database must not take the page's frame down with it."""
+    try:
+        with _db() as conn:
+            return {"hv_open_alerts": sum(v for k, v in queries.alert_counts(conn).items() if k != "info")}
+    except Exception:  # noqa: BLE001
+        return {"hv_open_alerts": None}
+
+
+def _since() -> tuple:
+    key = request.args.get("range", "6h")
+    key = key if key in RANGES else "6h"
+    return key, RANGES[key]
+
+
+def vm_css(state: str) -> str:
+    s = state or ""
+    if s == "Running":
+        return "ok"
+    if "Critical" in s:
+        return "err"
+    if s in ("Off", ""):
+        return ""
+    return "warn"
+
+
+bp.add_app_template_global(vm_css, "hv_vm_css")
+
+
+def _int_arg(name: str, default: int = 0) -> int:
+    try:
+        return max(0, int(request.args.get(name, default)))
+    except ValueError:
+        return default
+
+
+# ------------------------------------------------------------------ overview
+@bp.route("/")
+@login_required
+def overview():
+    cfg = config.load(_ctx())
+    with _db() as conn:
+        now = time.time()
+        return render_template(
+            "hyperv_dashboard/overview.html", t=queries.totals(conn), clusters=queries.clusters(conn), hosts=queries.hosts(conn),
+            alerts=queries.alerts_open(conn)[:10], problem=config.ready(cfg), unlisted=queries.unlisted_hosts(conn),
+            nodes=queries.nodes(conn, cfg["nodes"]), hb=hvdb.read_heartbeat(conn), now=now,
+            running=system.unit_active(plugin_manager.service_unit_name(PLUGIN_ID, "collector")))
+
+
+# ------------------------------------------------------------------ hosts
+@bp.route("/hosts")
+@login_required
+def hosts_page():
+    cluster = request.args.get("cluster", "")
+    with _db() as conn:
+        rows = queries.hosts(conn, cluster or None)
+        spark = {h["host_id"]: history.points(conn, "host", h["host_id"], "cpu_pct", 6, int(time.time()), 60) for h in rows}
+        return render_template("hyperv_dashboard/hosts.html", hosts=rows, spark=spark, cluster=cluster, clusters=queries.clusters(conn))
+
+
+@bp.route("/hosts/<host_id>")
+@login_required
+def host_page(host_id):
+    rkey, hours = _since()
+    with _db() as conn:
+        h = queries.host(conn, host_id)
+        if h is None:
+            abort(404)
+        now = int(time.time())
+        vm_rows, _total = queries.vms(conn, host_id=host_id, per_page=500)
+        return render_template(
+            "hyperv_dashboard/host.html", h=h, nics=queries.host_nics(conn, host_id), vms=vm_rows, rkey=rkey, ranges=list(RANGES),
+            cpu=history.points(conn, "host", host_id, "cpu_pct", hours, now), mem=history.points(conn, "host", host_id, "mem_used_pct", hours, now),
+            alerts=[a for a in queries.alerts_open(conn) if a["entity_id"] == host_id],
+            stats=[s for s in queries.collector_stats(conn) if h.get("node") and s["node"] == h["node"]])
+
+
+# ------------------------------------------------------------------ VMs
+@bp.route("/vms")
+@login_required
+def vms_page():
+    args = {k: request.args.get(k, "") for k in ("q", "state", "host", "cluster", "flag", "sort")}
+    page = _int_arg("page")
+    with _db() as conn:
+        rows, total = queries.vms(conn, args["q"].strip(), args["state"], args["host"], args["cluster"], args["flag"], args["sort"] or "name", page)
+        now = int(time.time())
+        spark = {v["vm_id"]: history.points(conn, "vm", v["vm_id"], "cpu_pct", 6, now, 40) for v in rows if v["state"] == "Running"}
+        return render_template("hyperv_dashboard/vms.html", vms=rows, total=total, page=page, per_page=queries.PER_PAGE, f=args, spark=spark,
+                               hosts=queries.hosts(conn), clusters=queries.clusters(conn))
+
+
+@bp.route("/vms/<vm_id>")
+@login_required
+def vm_page(vm_id):
+    rkey, hours = _since()
+    with _db() as conn:
+        v = queries.vm(conn, vm_id)
+        if v is None:
+            abort(404)
+        now = int(time.time())
+        return render_template(
+            "hyperv_dashboard/vm.html", v=v, disks=queries.vm_disks(conn, vm_id), nics=queries.vm_nics(conn, vm_id), rkey=rkey, ranges=list(RANGES),
+            cpu=history.points(conn, "vm", vm_id, "cpu_pct", hours, now), assigned=history.points(conn, "vm", vm_id, "mem_assigned_mb", hours, now),
+            demand=history.points(conn, "vm", vm_id, "mem_demand_mb", hours, now), alerts=[a for a in queries.alerts_open(conn) if a["entity_id"] == vm_id])
+
+
+# ------------------------------------------------------------------ storage and findings
+@bp.route("/storage")
+@login_required
+def storage_page():
+    with _db() as conn:
+        now = int(time.time())
+        rows = queries.csvs(conn)
+        spark = {c["csv_id"]: history.points(conn, "csv", c["csv_id"], "free_pct", 24 * 7, now, 80) for c in rows}
+        return render_template("hyperv_dashboard/storage.html", csvs=rows, spark=spark, s=queries.storage(conn),
+                               warn=config.load(_ctx())["csv_warn_pct"], crit=config.load(_ctx())["csv_crit_pct"])
+
+
+@bp.route("/findings")
+@login_required
+def findings_page():
+    with _db() as conn:
+        return render_template("hyperv_dashboard/findings.html", f=queries.findings(conn), hours=config.load(_ctx())["finding_hours"])
+
+
+def _csv_safe(v):
+    s = "" if v is None else str(v)
+    return "'" + s if s[:1] in ("=", "+", "-", "@", "\t", "\r") else s
+
+
+@bp.route("/findings/export.csv")
+@login_required
+def findings_export():
+    kind = request.args.get("kind", "orphans")
+    if kind not in ("orphans", "cbt"):
+        abort(400)
+    with _db() as conn:
+        rows = queries.findings(conn)[kind]
+    out = io.StringIO()
+    w = csv.writer(out)
+    w.writerow(["volume", "path", "size_bytes", "file_size_bytes", "modified_utc", "kind"])
+    for r in rows:
+        w.writerow([_csv_safe(r["csv"]), _csv_safe(r["path"]), r["size_bytes"] or "", r["file_size_bytes"] or "", fmt.when(r["modified_at"]), r["file_kind"]])
+    return Response(out.getvalue(), mimetype="text/csv", headers={"Content-Disposition": f"attachment; filename=hyperv-{kind}.csv"})
+
+
+# ------------------------------------------------------------------ alerts
+@bp.route("/alerts")
+@login_required
+def alerts_page():
+    with _db() as conn:
+        return render_template("hyperv_dashboard/alerts.html", open_=queries.alerts_open(conn), recent=queries.alerts_recent(conn, 60))
+
+
+@bp.route("/alerts/<int:alert_id>/ack", methods=["POST"])
+@login_required
+def alert_ack(alert_id):
+    check_csrf()
+    with _db() as conn:
+        ok = alerts.acknowledge(conn, alert_id, current_user() or "", int(time.time()))
+        if ok:
+            hvdb.audit(conn, current_user() or "", "alert.acknowledge", str(alert_id), True, request.remote_addr or "")
+    flash("Acknowledged." if ok else "That alert is no longer open.", "success" if ok else "error")
+    return redirect(url_for(".alerts_page"))
+
+
+# ------------------------------------------------------------------ nodes and collectors
+@bp.route("/collectors")
+@login_required
+def collectors_page():
+    cfg = config.load(_ctx())
+    with _db() as conn:
+        stats = queries.collector_stats(conn)
+        return render_template("hyperv_dashboard/collectors.html", nodes=queries.nodes(conn, cfg["nodes"]), stats=stats,
+                               failures=queries.recent_failures(conn, 40), cfg=cfg, specs=COLLECTORS, hb=hvdb.read_heartbeat(conn),
+                               running=system.unit_active(plugin_manager.service_unit_name(PLUGIN_ID, "collector")))
+
+
+@bp.route("/nodes", methods=["GET", "POST"])
+@login_required
+def nodes_page():
+    ctx = _ctx()
+    cfg = config.load(ctx)
+    form_vals = None
+    if request.method == "POST":
+        check_csrf()
+        new, errors = config.from_form(request.form, cfg)
+        if errors:
+            for e in errors:
+                flash(e, "error")
+            form_vals = config.echo(request.form, cfg)
+        else:
+            config.save(ctx, new)
+            with _db() as conn:
+                hvdb.audit(conn, current_user() or "", "settings.save", f"{len(new['nodes'])} node(s)", True, request.remote_addr or "")
+            flash("Saved. The collector picks the new settings up within a couple of seconds; nothing is restarted.", "success")
+            return redirect(url_for(".nodes_page"))
+    shown = form_vals or cfg
+    with _db() as conn:
+        return render_template("hyperv_dashboard/nodes.html", cfg=shown, limits=config.LIMITS, auths=config.AUTHS, has_password=bool(cfg["password"]),
+                               nodes=queries.nodes(conn, cfg["nodes"]), unlisted=queries.unlisted_hosts(conn), problem=config.ready(cfg))
+
+
+@bp.route("/nodes/test", methods=["POST"])
+@login_required
+def node_test():
+    check_csrf()
+    cfg = config.load(_ctx())
+    node = (request.form.get("node") or "").strip()
+    if node not in cfg["nodes"]:
+        flash("That node is not in the saved list. Save the list first.", "error")
+    elif not cfg["username"] or not cfg["password"]:
+        flash("Enter and save the connect account's username and password first.", "error")
+    else:
+        tr = transport.make_transport(_ctx(), cfg)
+        try:
+            r = transport.test_node(tr, node)
+        finally:
+            tr.close()
+        if r["ok"]:
+            flash(r["message"], "success")
+        else:
+            flash(f"{node}: {r['message']}" + (f" ({r['detail']})" if r.get("detail") else ""), "error")
+    return redirect(url_for(".nodes_page"))
+
+
+@bp.route("/nodekit.zip")
+@login_required
+def nodekit():
+    """The node kit (module, installer, probe, setup notes) as one download. Built from the files shipped in the plugin."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for root, dirs, files in os.walk(KIT_DIR):
+            dirs.sort()
+            for name in sorted(files):
+                full = os.path.join(root, name)
+                with open(full, "rb") as f:
+                    data = f.read()
+                if name.endswith((".ps1", ".psm1", ".psd1", ".psrc", ".md")):
+                    data = data.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")          # Windows line endings for Windows files
+                info = zipfile.ZipInfo("HvDash-NodeKit/" + os.path.relpath(full, KIT_DIR).replace(os.sep, "/"), date_time=(2026, 1, 1, 0, 0, 0))
+                info.compress_type = zipfile.ZIP_DEFLATED
+                z.writestr(info, data)
+    return Response(buf.getvalue(), mimetype="application/zip", headers={"Content-Disposition": "attachment; filename=HvDash-NodeKit.zip"})
+
+
+# ------------------------------------------------------------------ search
+@bp.route("/search")
+@login_required
+def search_page():
+    q = (request.args.get("q") or "").strip()
+    with _db() as conn:
+        rows = queries.search(conn, q) if q else []
+    return render_template("hyperv_dashboard/search.html", q=q, rows=rows)

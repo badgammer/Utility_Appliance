@@ -1,0 +1,67 @@
+{% extends "base.html" %}
+{% from "hyperv_dashboard/_macros.html" import badge, sev, space_bar %}
+{% block title %}Hyper-V{% endblock %}
+{% block content %}
+<h1>Hyper-V</h1>
+{% set active_tab = "overview" %}{% include "hyperv_dashboard/_subnav.html" %}
+{% if problem %}
+  <div class="flash flash-error">{{ problem }} <a href="{{ url_for('.nodes_page') }}">Open Nodes</a></div>
+{% elif not running %}
+  <div class="flash flash-error">The collector service is not running, so nothing below is being updated. Start it with <code>sudo systemctl start uapp-plugin-hyperv-dashboard-collector</code>.</div>
+{% elif hb and hb.age > 60 %}
+  <div class="flash flash-error">The collector has not reported for {{ hb.age|hv_dur }}. See the <a href="{{ url_for('logs', source='hyperv-dashboard') }}">log</a>.</div>
+{% endif %}
+<p class="helptext"><label><input type="checkbox" id="hv-live-toggle" checked> Live: refresh this page's numbers every 10 seconds</label></p>
+
+<div id="hv-live">
+  {% set up = hosts|selectattr('status', 'equalto', 'up')|list|length %}
+  <div class="hv-grid-4">
+    <div class="card"><div class="stat-value">{{ up }}<span class="muted" style="font-size:16px"> / {{ hosts|length }}</span></div><div class="stat-label">hosts up</div></div>
+    <div class="card"><div class="stat-value">{{ t.vms_running }}<span class="muted" style="font-size:16px"> / {{ t.vms }}</span></div><div class="stat-label">VMs running{% if t.vms_other %} &middot; {{ t.vms_other }} in another state{% endif %}</div></div>
+    <div class="card"><div class="stat-value">{{ t.alerts.critical + t.alerts.warning }}</div><div class="stat-label">open alerts{% if t.alerts.critical %} &middot; {{ t.alerts.critical }} critical{% endif %}</div></div>
+    <div class="card"><div class="stat-value">{% if t.worst_free_pct is none %}-{% else %}{{ '%.0f' % (100 - t.worst_free_pct) }}%{% endif %}</div><div class="stat-label">used on the fullest volume</div></div>
+  </div>
+
+  {% if unlisted %}
+  <div class="hv-note">The cluster reports {{ unlisted|length }} host(s) that are not in the node list ({% for u in unlisted %}{{ u.name }}{% if not loop.last %}, {% endif %}{% endfor %}). Their VMs are not shown, and disk findings are withheld for their clusters. <a href="{{ url_for('.nodes_page') }}">Add them under Nodes.</a></div>
+  {% endif %}
+
+  <h2>Clusters and hosts</h2>
+  <table>
+    <tr><th>Cluster</th><th>Hosts up</th><th>VMs running</th><th>Volumes</th><th>Fullest volume</th><th>Alerts</th></tr>
+    {% for c in clusters %}
+    <tr>
+      <td><a href="{{ url_for('.hosts_page', cluster=c.cluster_id) }}">{{ c.name }}</a> {% if not c.is_clustered %}<span class="muted small">standalone host</span>{% elif c.state == 'Degraded' %}{{ badge('degraded', 'warn') }}{% endif %}</td>
+      <td>{{ c.hosts_up }} / {{ c.hosts }}</td>
+      <td>{{ c.vms_running }} / {{ c.vms }}</td>
+      <td>{{ c.csvs }}</td>
+      <td>{% if c.worst_free_pct is none %}-{% else %}{{ '%.0f' % (100 - c.worst_free_pct) }}% used{% endif %}</td>
+      <td>{% if c.alerts %}<a href="{{ url_for('.alerts_page') }}">{{ c.alerts }}</a>{% else %}<span class="muted">none</span>{% endif %}</td>
+    </tr>
+    {% else %}
+    <tr><td colspan="6">Nothing has been collected yet. {% if not problem %}The first results appear within a few seconds of the collector starting. Run <code>sudo uappctl run hyperv-dashboard poll</code> to see exactly what each node says.{% endif %}</td></tr>
+    {% endfor %}
+  </table>
+
+  <h2>Open alerts</h2>
+  <table>
+    <tr><th>Severity</th><th>What</th><th>Since</th></tr>
+    {% for a in alerts %}
+    <tr><td>{{ sev(a.severity) }}</td><td>{{ a.message }}</td><td class="muted">{{ a.first_seen|hv_ago }}</td></tr>
+    {% else %}
+    <tr><td colspan="3" class="muted">No open alerts.</td></tr>
+    {% endfor %}
+  </table>
+  {% if t.alerts.critical + t.alerts.warning + t.alerts.info > alerts|length %}<p class="muted small"><a href="{{ url_for('.alerts_page') }}">All alerts</a></p>{% endif %}
+
+  {% set bad = nodes|selectattr('checked')|rejectattr('reachable')|list %}
+  {% if bad %}
+  <h2>Nodes not answering</h2>
+  <table>
+    <tr><th>Node</th><th>Last answered</th><th>Problem</th></tr>
+    {% for n in bad %}<tr><td>{{ n.node }}</td><td>{{ n.last_ok|hv_ago }}</td><td>{{ n.last_error }}</td></tr>{% endfor %}
+  </table>
+  {% endif %}
+</div>
+{% include "hyperv_dashboard/_live.html" %}
+{% endblock %}

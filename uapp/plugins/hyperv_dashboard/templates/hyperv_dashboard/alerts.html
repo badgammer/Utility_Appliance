@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+{% from "hyperv_dashboard/_macros.html" import sev %}
+{% block title %}Hyper-V alerts{% endblock %}
+{% block content %}
+<h1>Alerts</h1>
+{% set active_tab = "alerts" %}{% include "hyperv_dashboard/_subnav.html" %}
+<p class="muted">An alert opens when a problem has lasted long enough to be real, and clears by itself a minute after the problem is gone. Warning and critical alerts are emailed (choose which kinds on the <a href="{{ url_for('notifications_page') }}">Notifications</a> page); info is shown here only. Acknowledging marks that you have seen it and does not silence anything.</p>
+<h2>Open ({{ open_|length }})</h2>
+<table>
+  <tr><th>Severity</th><th>What</th><th>Cluster</th><th>Since</th><th>Email</th><th></th></tr>
+  {% for a in open_ %}
+  <tr>
+    <td>{{ sev(a.severity) }}</td>
+    <td>{{ a.message }}{% if a.acknowledged %}<br><span class="muted small">acknowledged by {{ a.ack_by }} {{ a.ack_at|hv_ago }}</span>{% endif %}</td>
+    <td>{{ a.cluster_name or '' }}</td>
+    <td class="muted">{{ a.first_seen|hv_ago }}</td>
+    <td class="muted small">{% if a.severity == 'info' %}not emailed{% elif a.notified_open_at is none %}waiting to send{% elif a.notified_open_at == 0 %}off for this kind{% else %}sent{% endif %}</td>
+    <td>{% if not a.acknowledged %}<form method="post" action="{{ url_for('.alert_ack', alert_id=a.alert_id) }}" class="inline"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="btn btn-secondary btn-small" type="submit">Acknowledge</button></form>{% endif %}</td>
+  </tr>
+  {% else %}<tr><td colspan="6" class="muted">No open alerts.</td></tr>{% endfor %}
+</table>
+
+<h2>Recently cleared</h2>
+<table>
+  <tr><th>Severity</th><th>What</th><th>Lasted</th><th>Cleared</th></tr>
+  {% for a in recent %}<tr><td>{{ sev(a.severity) }}</td><td>{{ a.message }}</td><td>{{ (a.resolved_at - a.first_seen)|hv_dur }}</td><td class="muted">{{ a.resolved_at|hv_ago }}</td></tr>
+  {% else %}<tr><td colspan="4" class="muted">Nothing yet.</td></tr>{% endfor %}
+</table>
+{% endblock %}

@@ -1,0 +1,296 @@
+"""
+Read-side SQL for the pages, the console commands and the alert rules. Nothing here writes.
+
+Every function takes an open connection and returns plain dicts, so the templates and the tests see the same thing.
+"""
+from uapp.plugins.hyperv_dashboard.model import csv_label
+
+PER_PAGE = 100
+VM_SORTS = {"name": "lower(v.name)", "host": "lower(h.name), lower(v.name)", "state": "v.state, lower(v.name)",
+            "cpu": "v.cpu_pct DESC", "mem": "v.memory_assigned_mb DESC", "uptime": "v.uptime_seconds DESC",
+            "ip": "v.primary_ip, lower(v.name)"}
+SEVERITY_ORDER = "CASE severity WHEN 'critical' THEN 0 WHEN 'warning' THEN 1 ELSE 2 END"
+
+
+def _rows(cur) -> list:
+    return [dict(r) for r in cur.fetchall()]
+
+
+def csv_name(row) -> str:
+    """The short, familiar name of a volume ('VMStorage03'), from its path or its resource name."""
+    return csv_label(row["path"], row["name"])
+
+
+# ------------------------------------------------------------------ coverage
+def coverage(conn, cluster_id: str) -> tuple:
+    """(complete, why_not). Disk findings (orphans, hidden chains) are only meaningful when the appliance can see EVERY VM
+    of the cluster: every host must be in the node list and must have delivered a VM inventory. Otherwise the disks of the
+    VMs it cannot see would all look like orphans."""
+    hosts = conn.execute("SELECT host_id, name FROM host WHERE cluster_id=?", (cluster_id,)).fetchall()
+    if not hosts:
+        return False, "no hosts are known for this cluster yet"
+    polled = {r["host_id"] for r in conn.execute("SELECT host_id FROM node_status WHERE host_id IS NOT NULL")}
+    missing = [h["name"] for h in hosts if h["host_id"] not in polled]
+    if missing:
+        return False, f"{', '.join(missing)} {'is' if len(missing) == 1 else 'are'} not in the node list, so some VMs are not visible"
+    waiting = [h["name"] for h in hosts if not conn.execute(
+        "SELECT 1 FROM node_status ns JOIN collector_stat cs ON cs.node=ns.node AND cs.collector='vm_inventory' AND cs.ok_count>0 "
+        "WHERE ns.host_id=?", (h["host_id"],)).fetchone()]
+    if waiting:
+        return False, f"waiting for the first VM inventory from {', '.join(waiting)}"
+    return True, ""
+
+
+def unlisted_hosts(conn) -> list:
+    """Hosts the clusters report that are not in the node list: their VMs are invisible to the dashboard."""
+    return _rows(conn.execute(
+        "SELECT h.host_id, h.name, c.name AS cluster_name, h.node_state FROM host h JOIN cluster c ON c.cluster_id=h.cluster_id "
+        "WHERE c.is_clustered=1 AND h.host_id NOT IN (SELECT host_id FROM node_status WHERE host_id IS NOT NULL) ORDER BY c.name, h.name"))
+
+
+# ------------------------------------------------------------------ hosts and clusters
+def host_status(r: dict) -> tuple:
+    """(label, css) for a host row that was joined with node_status (see hosts())."""
+    if r.get("node") is not None:
+        if not r.get("checked"):
+            return "checking", ""
+        if not r.get("polled_ok"):
+            return "unreachable", "err"
+    state = r.get("node_state")
+    if not state:
+        return "unknown", ""
+    if state == "Up":
+        return "up", "ok"
+    if state == "Paused":
+        return "paused", "warn"
+    return state.lower(), "err"
+
+
+_HOSTS_SQL = ("SELECT h.*, c.name AS cluster_name, c.is_clustered, ns.node AS node, ns.reachable AS polled_ok, ns.checked AS checked, "
+              "ns.last_ok AS node_last_ok, ns.last_error AS node_error, ns.error_kind AS node_error_kind, "
+              "(SELECT COUNT(*) FROM vm v WHERE v.host_id=h.host_id AND v.removed_at IS NULL) AS vms, "
+              "(SELECT COUNT(*) FROM vm v WHERE v.host_id=h.host_id AND v.removed_at IS NULL AND v.state='Running') AS vms_running "
+              "FROM host h JOIN cluster c ON c.cluster_id=h.cluster_id LEFT JOIN node_status ns ON ns.host_id=h.host_id")
+
+
+def hosts(conn, cluster_id: str = None) -> list:
+    sql = _HOSTS_SQL + (" WHERE h.cluster_id=?" if cluster_id else "") + " ORDER BY lower(c.name), lower(h.name)"
+    out = _rows(conn.execute(sql, (cluster_id,) if cluster_id else ()))
+    for r in out:
+        r["status"], r["css"] = host_status(r)
+        r["mem_pct"] = (100.0 * r["mem_used_mb"] / r["memory_total_mb"]) if r.get("mem_used_mb") is not None and r.get("memory_total_mb") else None
+    return out
+
+
+def host(conn, host_id: str):
+    r = conn.execute(_HOSTS_SQL + " WHERE h.host_id=?", (host_id,)).fetchone()
+    if not r:
+        return None
+    r = dict(r)
+    r["status"], r["css"] = host_status(r)
+    r["mem_pct"] = (100.0 * r["mem_used_mb"] / r["memory_total_mb"]) if r.get("mem_used_mb") is not None and r.get("memory_total_mb") else None
+    return r
+
+
+def host_nics(conn, host_id: str) -> list:
+    return _rows(conn.execute("SELECT * FROM host_nic WHERE host_id=? ORDER BY is_virtual, lower(name)", (host_id,)))
+
+
+def clusters(conn) -> list:
+    out = _rows(conn.execute(
+        "SELECT c.cluster_id, c.name, c.is_clustered, c.state, c.s2d_enabled, c.raw_json, c.last_seen, "
+        "(SELECT COUNT(*) FROM host h WHERE h.cluster_id=c.cluster_id) AS hosts, "
+        "(SELECT COUNT(*) FROM vm v WHERE v.cluster_id=c.cluster_id AND v.removed_at IS NULL) AS vms, "
+        "(SELECT COUNT(*) FROM vm v WHERE v.cluster_id=c.cluster_id AND v.removed_at IS NULL AND v.state='Running') AS vms_running, "
+        "(SELECT COUNT(*) FROM csv x WHERE x.cluster_id=c.cluster_id) AS csvs, "
+        "(SELECT MIN(100.0 * x.free_bytes / x.size_bytes) FROM csv x WHERE x.cluster_id=c.cluster_id AND x.size_bytes > 0) AS worst_free_pct, "
+        "(SELECT COUNT(*) FROM alert a WHERE a.cluster_id=c.cluster_id AND a.resolved_at IS NULL AND a.severity <> 'info') AS alerts "
+        "FROM cluster c ORDER BY c.is_clustered DESC, lower(c.name)"))
+    for c in out:
+        c["hosts_up"] = sum(1 for h in hosts(conn, c["cluster_id"]) if h["status"] == "up")
+    return out
+
+
+# ------------------------------------------------------------------ VMs
+def vms(conn, q: str = "", state: str = "", host_id: str = "", cluster_id: str = "", flag: str = "", sort: str = "name",
+        page: int = 0, per_page: int = PER_PAGE, include_removed: bool = False) -> tuple:
+    """([vm rows], total). Each row carries cluster/host names and the finding flags."""
+    where, args = [], []
+    if not include_removed:
+        where.append("v.removed_at IS NULL")
+    if q:
+        like = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        where.append("(v.name LIKE ? ESCAPE '\\' OR v.primary_ip LIKE ? ESCAPE '\\' OR h.name LIKE ? ESCAPE '\\')")
+        args += [like, like, like]
+    if state == "running":
+        where.append("v.state = 'Running'")
+    elif state == "off":
+        where.append("v.state = 'Off'")
+    elif state == "other":
+        where.append("v.state NOT IN ('Running', 'Off')")
+    elif state == "critical":
+        where.append("(v.health = 'Critical' OR v.state LIKE '%Critical%')")
+    if host_id:
+        where.append("v.host_id = ?")
+        args.append(host_id)
+    if cluster_id:
+        where.append("v.cluster_id = ?")
+        args.append(cluster_id)
+    if flag == "checkpoints":
+        where.append("v.checkpoint_count > 0")
+    elif flag == "hidden":
+        where.append("hc.vm_id IS NOT NULL")
+    elif flag == "split":
+        where.append("ss.vm_id IS NOT NULL")
+    elif flag == "unknown_ip":
+        where.append("v.state = 'Running' AND (v.primary_ip IS NULL OR v.primary_ip = '')")
+    base = ("FROM vm v JOIN cluster c ON c.cluster_id=v.cluster_id LEFT JOIN host h ON h.host_id=v.host_id "
+            "LEFT JOIN v_hidden_chain hc ON hc.vm_id=v.vm_id LEFT JOIN v_vm_split_storage ss ON ss.vm_id=v.vm_id"
+            + (" WHERE " + " AND ".join(where) if where else ""))
+    total = conn.execute("SELECT COUNT(*) " + base, args).fetchone()[0]
+    order = VM_SORTS.get(sort, VM_SORTS["name"])
+    rows = _rows(conn.execute(
+        "SELECT v.*, c.name AS cluster_name, h.name AS host_name, (hc.vm_id IS NOT NULL) AS hidden_chain, (ss.vm_id IS NOT NULL) AS split_storage "
+        + base + f" ORDER BY {order} LIMIT ? OFFSET ?", args + [per_page, max(0, page) * per_page]))
+    return rows, total
+
+
+def vm(conn, vm_id: str):
+    r = conn.execute("SELECT v.*, c.name AS cluster_name, h.name AS host_name, (hc.vm_id IS NOT NULL) AS hidden_chain, hc.diff_files, "
+                     "(ss.vm_id IS NOT NULL) AS split_storage FROM vm v JOIN cluster c ON c.cluster_id=v.cluster_id "
+                     "LEFT JOIN host h ON h.host_id=v.host_id LEFT JOIN v_hidden_chain hc ON hc.vm_id=v.vm_id "
+                     "LEFT JOIN v_vm_split_storage ss ON ss.vm_id=v.vm_id WHERE v.vm_id=?", (vm_id,)).fetchone()
+    return dict(r) if r else None
+
+
+def vm_disks(conn, vm_id: str) -> list:
+    """Each attached disk with the chain of parents behind it (a disk with no checkpoints has a chain of one)."""
+    out = []
+    for d in _rows(conn.execute("SELECT * FROM vm_disk WHERE vm_id=? ORDER BY controller_type, controller_number, controller_location", (vm_id,))):
+        d["chain"] = _rows(conn.execute(
+            "SELECT c.path, c.depth, f.vhd_type, f.size_bytes, f.file_size_bytes, f.is_readable, f.read_error, f.file_kind FROM v_vhd_chain c "
+            "LEFT JOIN vhd_file f ON lower(f.path)=lower(c.path) WHERE c.vm_id=? AND lower(c.leaf_path)=lower(?) ORDER BY c.depth",
+            (vm_id, d["path"])))
+        csv = conn.execute("SELECT csv_name FROM v_vm_disk_csv WHERE vm_id=? AND lower(path)=lower(?)", (vm_id, d["path"])).fetchone()
+        d["csv"] = csv["csv_name"] if csv else None
+        out.append(d)
+    return out
+
+
+def vm_nics(conn, vm_id: str) -> list:
+    import json
+    out = _rows(conn.execute("SELECT * FROM vm_nic WHERE vm_id=? ORDER BY name", (vm_id,)))
+    for n in out:
+        try:
+            n["ips"] = json.loads(n.get("ip_addresses") or "[]")
+        except ValueError:
+            n["ips"] = []
+    return out
+
+
+# ------------------------------------------------------------------ storage
+def csvs(conn) -> list:
+    out = _rows(conn.execute(
+        "SELECT x.*, c.name AS cluster_name, h.name AS owner_name, vd.name AS vdisk_name, vd.resiliency, vd.health AS vdisk_health, "
+        "(SELECT COUNT(DISTINCT d.vm_id) FROM v_vm_disk_csv d JOIN vm v ON v.vm_id=d.vm_id WHERE d.csv_id=x.csv_id AND v.removed_at IS NULL) AS vms "
+        "FROM csv x JOIN cluster c ON c.cluster_id=x.cluster_id LEFT JOIN host h ON h.host_id=x.owner_host_id "
+        "LEFT JOIN virtual_disk vd ON vd.virtual_disk_id=x.virtual_disk_id ORDER BY lower(c.name), lower(x.name)"))
+    for r in out:
+        r["label"] = csv_name(r)
+        r["free_pct"] = (100.0 * r["free_bytes"] / r["size_bytes"]) if r.get("size_bytes") and r.get("free_bytes") is not None else None
+        r["used_bytes"] = (r["size_bytes"] - r["free_bytes"]) if r.get("size_bytes") and r.get("free_bytes") is not None else None
+    return out
+
+
+def storage(conn) -> dict:
+    return {
+        "pools": _rows(conn.execute("SELECT p.*, c.name AS cluster_name FROM storage_pool p JOIN cluster c ON c.cluster_id=p.cluster_id ORDER BY lower(p.name)")),
+        "vdisks": _rows(conn.execute("SELECT v.*, p.name AS pool_name FROM virtual_disk v JOIN storage_pool p ON p.pool_id=v.pool_id ORDER BY lower(v.name)")),
+        "pdisks": _rows(conn.execute("SELECT d.*, h.name AS host_name FROM physical_disk d LEFT JOIN host h ON h.host_id=d.host_id "
+                                     "ORDER BY CASE d.health WHEN 'Healthy' THEN 1 ELSE 0 END, lower(h.name), lower(d.friendly_name)")),
+        "jobs": _rows(conn.execute("SELECT * FROM storage_job ORDER BY started_at")),
+    }
+
+
+# ------------------------------------------------------------------ findings
+def findings(conn) -> dict:
+    """What looks wrong on disk, per cluster, with whether the appliance can see enough to say so (see coverage())."""
+    out = {"clusters": [], "hidden": [], "orphans": [], "cbt": [], "split": [], "unreadable": []}
+    for c in conn.execute("SELECT cluster_id, name FROM cluster WHERE is_clustered=1 ORDER BY lower(name)").fetchall():
+        ok, why = coverage(conn, c["cluster_id"])
+        out["clusters"].append({"cluster_id": c["cluster_id"], "name": c["name"], "complete": ok, "why": why})
+    good = {c["cluster_id"] for c in out["clusters"] if c["complete"]}
+    for r in _rows(conn.execute("SELECT h.vm_id, h.name, h.diff_files, v.cluster_id, v.checkpoint_count FROM v_hidden_chain h JOIN vm v ON v.vm_id=h.vm_id "
+                                "WHERE v.removed_at IS NULL ORDER BY lower(h.name)")):
+        if r["cluster_id"] in good:
+            out["hidden"].append(r)
+    for key, view in (("orphans", "v_orphan_vhd"), ("cbt", "v_orphan_cbt")):
+        for r in _rows(conn.execute(f"SELECT o.*, c.cluster_id, c.name AS csv_resource, c.path AS csv_path FROM {view} o JOIN csv c ON c.csv_id=o.csv_id "
+                                    "ORDER BY o.file_size_bytes DESC")):
+            if r["cluster_id"] in good:
+                r["csv"] = csv_label(r["csv_path"], r["csv_resource"])
+                out[key].append(r)
+    for r in _rows(conn.execute("SELECT s.vm_id, s.name, s.csv_count, v.cluster_id FROM v_vm_split_storage s JOIN vm v ON v.vm_id=s.vm_id "
+                                "WHERE v.removed_at IS NULL ORDER BY lower(s.name)")):
+        if r["cluster_id"] in good:
+            out["split"].append(r)
+    out["unreadable"] = _rows(conn.execute("SELECT f.path, f.read_error, f.file_size_bytes, f.modified_at, c.path AS csv_path, c.name AS csv_resource "
+                                           "FROM vhd_file f JOIN csv c ON c.csv_id=f.csv_id WHERE f.is_readable=0 ORDER BY f.path LIMIT 200"))
+    return out
+
+
+# ------------------------------------------------------------------ alerts
+def alerts_open(conn) -> list:
+    return _rows(conn.execute(f"SELECT a.*, c.name AS cluster_name FROM alert a LEFT JOIN cluster c ON c.cluster_id=a.cluster_id "
+                              f"WHERE a.resolved_at IS NULL ORDER BY {SEVERITY_ORDER}, a.first_seen DESC"))
+
+
+def alerts_recent(conn, limit: int = 100) -> list:
+    return _rows(conn.execute("SELECT a.*, c.name AS cluster_name FROM alert a LEFT JOIN cluster c ON c.cluster_id=a.cluster_id "
+                              "WHERE a.resolved_at IS NOT NULL ORDER BY a.resolved_at DESC LIMIT ?", (limit,)))
+
+
+def alert_counts(conn) -> dict:
+    out = {"critical": 0, "warning": 0, "info": 0}
+    for r in conn.execute("SELECT severity, COUNT(*) AS n FROM alert WHERE resolved_at IS NULL GROUP BY severity"):
+        out[r["severity"]] = r["n"]
+    return out
+
+
+# ------------------------------------------------------------------ nodes and collectors
+def nodes(conn, listed: list) -> list:
+    """The node list joined with what has been learned about each (a node never polled has a row of Nones)."""
+    have = {r["node"]: dict(r) for r in conn.execute("SELECT ns.*, h.name AS host_name, c.name AS cluster_name FROM node_status ns "
+                                                   "LEFT JOIN host h ON h.host_id=ns.host_id LEFT JOIN cluster c ON c.cluster_id=h.cluster_id")}
+    return [have.get(n) or {"node": n, "host_id": None, "reachable": 0, "checked": 0, "last_ok": None, "last_attempt": None, "fail_count": 0,
+                            "last_error": None, "error_kind": None, "host_name": None, "cluster_name": None} for n in listed]
+
+
+def collector_stats(conn) -> list:
+    return _rows(conn.execute("SELECT * FROM collector_stat ORDER BY lower(node), collector, target"))
+
+
+def recent_failures(conn, limit: int = 50) -> list:
+    return _rows(conn.execute("SELECT * FROM collector_run WHERE success=0 ORDER BY run_id DESC LIMIT ?", (limit,)))
+
+
+# ------------------------------------------------------------------ totals and search
+def totals(conn) -> dict:
+    t = {}
+    t["hosts"] = conn.execute("SELECT COUNT(*) FROM host").fetchone()[0]
+    vm = conn.execute("SELECT COUNT(*) AS n, COALESCE(SUM(state='Running'), 0) AS running, COALESCE(SUM(state='Off'), 0) AS off FROM vm WHERE removed_at IS NULL").fetchone()
+    t["vms"], t["vms_running"], t["vms_off"] = vm["n"], vm["running"], vm["off"]
+    t["vms_other"] = t["vms"] - t["vms_running"] - t["vms_off"]
+    t["csvs"] = conn.execute("SELECT COUNT(*) FROM csv").fetchone()[0]
+    r = conn.execute("SELECT MIN(100.0 * free_bytes / size_bytes) FROM csv WHERE size_bytes > 0").fetchone()[0]
+    t["worst_free_pct"] = r
+    t["alerts"] = alert_counts(conn)
+    t["vcpus"] = conn.execute("SELECT COALESCE(SUM(cpu_count), 0) FROM vm WHERE removed_at IS NULL AND state='Running'").fetchone()[0]
+    t["vm_mem_mb"] = conn.execute("SELECT COALESCE(SUM(memory_assigned_mb), 0) FROM vm WHERE removed_at IS NULL AND state='Running'").fetchone()[0]
+    return t
+
+
+def search(conn, q: str, limit: int = 60) -> list:
+    like = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+    return _rows(conn.execute("SELECT * FROM v_search WHERE title LIKE ? ESCAPE '\\' OR subtitle LIKE ? ESCAPE '\\' OR extra LIKE ? ESCAPE '\\' "
+                              "ORDER BY kind, lower(title) LIMIT ?", (like, like, like, limit)))

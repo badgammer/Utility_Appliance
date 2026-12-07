@@ -1,0 +1,34 @@
+{% macro badge(label, css='') %}<span class="badge{% if css %} badge-{{ css }}{% endif %}">{{ label }}</span>{% endmacro %}
+
+{% macro sev(s) %}<span class="badge badge-{{ 'err' if s == 'critical' else 'warn' if s == 'warning' else '' }}">{{ s }}</span>{% endmacro %}
+
+{# A usage bar. free_pct drives the colour against the warning and critical free-space levels. #}
+{% macro space_bar(free_pct, warn, crit) %}
+  {% if free_pct is none %}<span class="muted">-</span>{% else %}
+  {% set used = 100 - free_pct %}
+  <div class="hv-bar" title="{{ '%.1f' % used }}% used"><i class="{{ 'crit' if free_pct < crit else 'warn' if free_pct < warn else '' }}" style="width: {{ [used, 100]|min }}%"></i></div>
+  {% endif %}
+{% endmacro %}
+
+{# A load bar for CPU or memory percentages: amber above 80, red above 92. #}
+{% macro load_bar(pct) %}
+  {% if pct is none %}<span class="muted">-</span>{% else %}
+  <div class="hv-bar" title="{{ '%.0f' % pct }}%"><i class="{{ 'crit' if pct > 92 else 'warn' if pct > 80 else '' }}" style="width: {{ [pct, 100]|min }}%"></i></div>
+  {% endif %}
+{% endmacro %}
+
+{% macro pager(url_endpoint, page, total, per_page, args) %}
+  {% if total > per_page %}
+  <p class="muted small">
+    {% if page > 0 %}<a href="{{ url_for(url_endpoint, page=page - 1, **args) }}">&larr; previous</a> {% endif %}
+    {{ page * per_page + 1 }}&ndash;{{ [(page + 1) * per_page, total]|min }} of {{ total }}
+    {% if (page + 1) * per_page < total %} <a href="{{ url_for(url_endpoint, page=page + 1, **args) }}">next &rarr;</a>{% endif %}
+  </p>
+  {% endif %}
+{% endmacro %}
+
+{% macro range_links(endpoint, rkey, ranges, id_name, id_value) %}
+  <p class="muted small">Range:
+  {% for r in ranges %}{% if r == rkey %}<strong>{{ r }}</strong>{% else %}<a href="{{ url_for(endpoint, range=r, **{id_name: id_value}) }}">{{ r }}</a>{% endif %}{% if not loop.last %} &middot; {% endif %}{% endfor %}
+  </p>
+{% endmacro %}

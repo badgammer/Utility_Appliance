@@ -57,6 +57,22 @@ uappctl notify event <plugin-id>.<event> --key <subject> --detail "text"     # a
 
 A device behind a down parent is shown as unreachable and sends nothing of its own. Details: `docs/PING-MONITOR.md`.
 
+## hyperv-dashboard alerts
+
+| Alert | When it fires | Default |
+|---|---|---|
+| `hyperv-dashboard.node_unreachable` | A host has not answered for 90 seconds (adjustable), or never answered three tries in a row. | on |
+| `hyperv-dashboard.cluster_problem` | The cluster reports a node Down or Isolated, a volume is offline, or a volume has been in redirected I/O for 10 minutes. | on |
+| `hyperv-dashboard.capacity` | A cluster volume is under 15% free (warning) or 8% (critical) for 5 minutes. | on |
+| `hyperv-dashboard.storage_health` | A storage pool, virtual disk or physical disk is not Healthy for 2 minutes, or an SSD reports 90% wear. | on |
+| `hyperv-dashboard.vm_problem` | A VM is in a Critical state, or the cluster reports it Failed or PartialOnline. | on |
+| `hyperv-dashboard.collector_failing` | A collector has failed three times in a row on a reachable host and has not worked for 5 minutes (typically a missing right). At most every 6 hours per collector. | on |
+| `hyperv-dashboard.findings` | A hidden checkpoint chain, orphaned disk files, or a VM spread over several volumes, still present after 2 hours. Info-level findings are never emailed. | **off** |
+| `hyperv-dashboard.resolved` | An alert that was emailed has cleared. | on |
+
+Three or more alerts of one kind arriving together are sent as one digest. A failed send is retried every 5 minutes for 24 hours.
+Details: `docs/HYPERV-DASHBOARD.md`.
+
 ## smtp-relay alerts
 
 | Alert | When it fires | Default |

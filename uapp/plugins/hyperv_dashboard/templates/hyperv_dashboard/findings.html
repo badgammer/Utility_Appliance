@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+{% block title %}Hyper-V findings{% endblock %}
+{% block content %}
+<h1>Findings</h1>
+{% set active_tab = "findings" %}{% include "hyperv_dashboard/_subnav.html" %}
+<p class="muted">Things that look wrong on disk. They are listed here as soon as they are seen, and raise an alert only if they are still there after {{ hours }} hour(s), because a running backup legitimately creates and removes differencing disks for a while. Nothing here is ever deleted or changed by this appliance: it only tells you where to look.</p>
+
+{% for c in f.clusters if not c.complete %}
+<div class="hv-note"><strong>{{ c.name }}:</strong> findings are withheld because {{ c.why }}. Without every host's VM list, the disks of the VMs it cannot see would all look orphaned.</div>
+{% endfor %}
+
+<h2>VMs with a hidden checkpoint chain ({{ f.hidden|length }})</h2>
+<p class="muted small">A VM whose disk chain contains differencing disks (.avhdx) although it has no checkpoints. Usually left behind by a failed or interrupted backup, or a checkpoint merge that did not finish.</p>
+<table>
+  <tr><th>VM</th><th>Differencing files in the chain</th><th>Checkpoints reported</th></tr>
+  {% for r in f.hidden %}<tr><td><a href="{{ url_for('.vm_page', vm_id=r.vm_id) }}">{{ r.name }}</a></td><td>{{ r.diff_files }}</td><td>{{ r.checkpoint_count or 0 }}</td></tr>
+  {% else %}<tr><td colspan="3" class="muted">None.</td></tr>{% endfor %}
+</table>
+
+<h2>Disk files no VM uses ({{ f.orphans|length }})</h2>
+<p class="muted small">VHD and VHDX files on a cluster volume that are not attached to any VM and are not part of any VM's chain. Check each before removing it: a VM that is off, in a different cluster, or being restored may still need it.
+  {% if f.orphans %}<a href="{{ url_for('.findings_export', kind='orphans') }}">Download as CSV</a>{% endif %}</p>
+<table>
+  <tr><th>Volume</th><th>File</th><th>On disk</th><th>Type</th><th>Last written</th></tr>
+  {% for r in f.orphans[:200] %}<tr><td>{{ r.csv }}</td><td class="mono small">{{ r.path }}</td><td>{{ r.file_size_bytes|hv_bytes }}</td><td>{{ r.vhd_type or r.file_kind }}</td><td>{{ r.modified_at|hv_ago }}</td></tr>
+  {% else %}<tr><td colspan="5" class="muted">None.</td></tr>{% endfor %}
+</table>
+{% if f.orphans|length > 200 %}<p class="muted small">Showing the largest 200 of {{ f.orphans|length }}. The CSV download has all of them.</p>{% endif %}
+
+<h2>Change-tracking files whose disk is gone ({{ f.cbt|length }})</h2>
+<p class="muted small">.rct and .mrt files (resilient change tracking, written by backup software) with no matching disk. Harmless but they take space and clutter the folder. <a href="{{ url_for('.findings_export', kind='cbt') }}">Download as CSV</a></p>
+<table>
+  <tr><th>Volume</th><th>File</th><th>On disk</th><th>Last written</th></tr>
+  {% for r in f.cbt[:100] %}<tr><td>{{ r.csv }}</td><td class="mono small">{{ r.path }}</td><td>{{ r.file_size_bytes|hv_bytes }}</td><td>{{ r.modified_at|hv_ago }}</td></tr>
+  {% else %}<tr><td colspan="4" class="muted">None.</td></tr>{% endfor %}
+</table>
+
+<h2>VMs whose files are on more than one volume ({{ f.split|length }})</h2>
+<table>
+  <tr><th>VM</th><th>Volumes</th></tr>
+  {% for r in f.split %}<tr><td><a href="{{ url_for('.vm_page', vm_id=r.vm_id) }}">{{ r.name }}</a></td><td>{{ r.csv_count }}</td></tr>
+  {% else %}<tr><td colspan="2" class="muted">None.</td></tr>{% endfor %}
+</table>
+
+{% if f.unreadable %}
+<h2>Disk files that could not be read ({{ f.unreadable|length }})</h2>
+<p class="muted small">The disk was locked, in use, or damaged when the scan tried to read its header. A file that stays here across scans is worth a look.</p>
+<table>
+  <tr><th>File</th><th>Reason</th></tr>
+  {% for r in f.unreadable %}<tr><td class="mono small">{{ r.path }}</td><td class="small">{{ r.read_error }}</td></tr>{% endfor %}
+</table>
+{% endif %}
+{% endblock %}

@@ -1,0 +1,67 @@
+{% extends "base.html" %}
+{% from "hyperv_dashboard/_macros.html" import badge, space_bar %}
+{% block title %}Hyper-V storage{% endblock %}
+{% block content %}
+<h1>Storage</h1>
+{% set active_tab = "storage" %}{% include "hyperv_dashboard/_subnav.html" %}
+<p class="helptext"><label style="display:inline"><input type="checkbox" id="hv-live-toggle" checked> Live</label>
+  &middot; Space warns below {{ warn }}% free and is critical below {{ crit }}% (change under Nodes).</p>
+<div id="hv-live">
+<h2>Cluster shared volumes</h2>
+<table>
+  <tr><th>Volume</th><th>Owner</th><th>State</th><th style="min-width:200px">Space</th><th>7 days</th><th>Backed by</th><th>VMs</th></tr>
+  {% for c in csvs %}
+  <tr>
+    <td><strong>{{ c.label }}</strong><br><span class="muted small">{{ c.cluster_name }}{% if c.fs_type %} &middot; {{ c.fs_type }}{% endif %}</span></td>
+    <td>{{ c.owner_name or '-' }}</td>
+    <td>{{ badge(c.state or '-', 'ok' if c.state == 'Online' else 'err') }}
+        {% if c.maintenance_mode %}<br>{{ badge('maintenance', 'warn') }}{% elif c.io_mode and c.io_mode != 'Direct' %}<br>{{ badge('redirected I/O', 'warn') }}<br><span class="muted small">{{ c.io_mode }}{% if c.redirected_reason %}: {{ c.redirected_reason }}{% endif %}</span>{% endif %}</td>
+    <td>{{ space_bar(c.free_pct, warn, crit) }}<span class="small">{{ c.free_bytes|hv_bytes }} free of {{ c.size_bytes|hv_bytes }}{% if c.free_pct is not none %} ({{ '%.1f' % c.free_pct }}%){% endif %}</span></td>
+    <td>{{ hv_spark(spark[c.csv_id], width=90, height=22, ymax=100, unit='%') }}</td>
+    <td class="small">{% if c.backing_type == 's2d' %}Storage Spaces Direct{% if c.vdisk_name %}<br>{{ c.vdisk_name }}{% if c.resiliency %} &middot; {{ c.resiliency }}{% endif %}{% endif %}{% elif c.backing_type == 'san' %}SAN or other{% else %}-{% endif %}</td>
+    <td>{{ c.vms }}</td>
+  </tr>
+  {% else %}<tr><td colspan="7" class="muted">No cluster shared volumes. (A standalone host has none.)</td></tr>{% endfor %}
+</table>
+
+{% if s.pools %}
+<h2>Storage pools</h2>
+<table>
+  <tr><th>Pool</th><th>Cluster</th><th>Health</th><th>Status</th><th>Allocated</th></tr>
+  {% for p in s.pools %}<tr><td>{{ p.name }}</td><td>{{ p.cluster_name }}</td><td>{{ badge(p.health, 'ok' if p.health == 'Healthy' else 'err' if p.health == 'Unhealthy' else 'warn') }}</td><td>{{ p.operational }}</td>
+      <td>{{ p.allocated_bytes|hv_bytes }} of {{ p.size_bytes|hv_bytes }}</td></tr>{% endfor %}
+</table>
+{% endif %}
+
+{% if s.vdisks %}
+<h2>Virtual disks</h2>
+<table>
+  <tr><th>Name</th><th>Pool</th><th>Resiliency</th><th>Size</th><th>Footprint on pool</th><th>Health</th><th>Status</th></tr>
+  {% for v in s.vdisks %}<tr><td>{{ v.name }}</td><td>{{ v.pool_name }}</td><td>{{ v.resiliency }}{% if v.copies %} ({{ v.copies }} copies){% endif %}</td><td>{{ v.size_bytes|hv_bytes }}</td><td>{{ v.footprint_bytes|hv_bytes }}</td>
+      <td>{{ badge(v.health, 'ok' if v.health == 'Healthy' else 'err' if v.health == 'Unhealthy' else 'warn') }}</td><td>{{ v.operational }}</td></tr>{% endfor %}
+</table>
+{% endif %}
+
+{% if s.pdisks %}
+<h2>Physical disks</h2>
+<table>
+  <tr><th>Disk</th><th>Host</th><th>Type</th><th>Size</th><th>Health</th><th>Wear</th><th>Temp</th><th>Errors (read / write)</th></tr>
+  {% for d in s.pdisks %}<tr><td>{{ d.friendly_name }}<br><span class="muted small mono">{{ d.serial }}</span></td><td>{{ d.host_name or '-' }}</td><td>{{ d.media_type }} {{ d.bus_type or '' }}<br><span class="muted small">{{ d.usage }}</span></td>
+      <td>{{ d.size_bytes|hv_bytes }}</td><td>{{ badge(d.health, 'ok' if d.health == 'Healthy' else 'err' if d.health == 'Unhealthy' else 'warn') }}{% if d.operational and d.operational != 'OK' %}<br><span class="muted small">{{ d.operational }}</span>{% endif %}</td>
+      <td>{{ (d.wear_pct ~ '%') if d.wear_pct is not none else '-' }}</td><td>{{ (d.temperature_c ~ ' C') if d.temperature_c is not none else '-' }}</td>
+      <td>{{ d.read_errors if d.read_errors is not none else '-' }} / {{ d.write_errors if d.write_errors is not none else '-' }}</td></tr>{% endfor %}
+</table>
+{% elif csvs and not s.pools %}
+<p class="muted small">No storage pool or physical disk information. That is normal for a SAN or a standalone host. On Storage Spaces Direct, check the <a href="{{ url_for('.collectors_page') }}">Collectors</a> page: the storage collector may be failing, which usually means the run-as account lacks a right.</p>
+{% endif %}
+
+{% if s.jobs %}
+<h2>Storage jobs (repairs, rebalances)</h2>
+<table>
+  <tr><th>Job</th><th>State</th><th>Progress</th><th>Started</th></tr>
+  {% for j in s.jobs %}<tr><td>{{ j.name }}</td><td>{{ j.state }}</td><td>{{ j.percent if j.percent is not none else '-' }}%{% if j.bytes_total %} &middot; {{ j.bytes_processed|hv_bytes }} of {{ j.bytes_total|hv_bytes }}{% endif %}</td><td>{{ j.started_at|hv_ago }}</td></tr>{% endfor %}
+</table>
+{% endif %}
+</div>
+{% include "hyperv_dashboard/_live.html" %}
+{% endblock %}

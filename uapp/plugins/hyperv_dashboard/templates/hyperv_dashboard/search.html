@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block title %}Search{% endblock %}
+{% block content %}
+<h1>Search</h1>
+{% set active_tab = "search" %}{% include "hyperv_dashboard/_subnav.html" %}
+{% if not q %}
+<p class="muted">Type a VM name, an IP address, a host name or a volume name in the box above.</p>
+{% else %}
+<p class="muted">{{ rows|length }} result(s) for <strong>{{ q }}</strong>.</p>
+<table>
+  <tr><th>Kind</th><th>Name</th><th>Where</th><th>Detail</th></tr>
+  {% for r in rows %}
+  <tr>
+    <td>{{ r.kind }}</td>
+    <td>{% if r.kind == 'vm' %}<a href="{{ url_for('.vm_page', vm_id=r.id) }}">{{ r.title }}</a>{% elif r.kind == 'host' %}<a href="{{ url_for('.host_page', host_id=r.id) }}">{{ r.title }}</a>{% else %}<a href="{{ url_for('.storage_page') }}">{{ r.title }}</a>{% endif %}</td>
+    <td class="small">{{ r.subtitle }}</td><td class="mono small">{{ r.extra }}</td>
+  </tr>
+  {% else %}<tr><td colspan="4" class="muted">No matches.</td></tr>{% endfor %}
+</table>
+{% endif %}
+{% endblock %}

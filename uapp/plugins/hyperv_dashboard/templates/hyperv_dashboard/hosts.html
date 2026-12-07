@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% from "hyperv_dashboard/_macros.html" import badge, load_bar %}
+{% block title %}Hyper-V hosts{% endblock %}
+{% block content %}
+<h1>Hosts</h1>
+{% set active_tab = "hosts" %}{% include "hyperv_dashboard/_subnav.html" %}
+<p class="helptext">
+  {% if cluster %}<a href="{{ url_for('.hosts_page') }}">All clusters</a>{% else %}All clusters{% endif %}
+  {% for c in clusters %} &middot; {% if c.cluster_id == cluster %}<strong>{{ c.name }}</strong>{% else %}<a href="{{ url_for('.hosts_page', cluster=c.cluster_id) }}">{{ c.name }}</a>{% endif %}{% endfor %}
+  &nbsp;&nbsp;<label style="display:inline"><input type="checkbox" id="hv-live-toggle" checked> Live</label>
+</p>
+<div id="hv-live">
+<table>
+  <tr><th>Host</th><th>Status</th><th>CPU</th><th>Memory</th><th>VMs</th><th>Uptime</th><th>Hardware</th></tr>
+  {% for h in hosts %}
+  <tr>
+    <td><a href="{{ url_for('.host_page', host_id=h.host_id) }}">{{ h.name }}</a><br><span class="muted small">{{ h.cluster_name }}{% if not h.node %} &middot; not in the node list{% endif %}</span></td>
+    <td>{{ badge(h.status, h.css) }}{% if h.drain_status and h.drain_status not in ('NotInitiated',) %}<br><span class="muted small">drain: {{ h.drain_status }}</span>{% endif %}
+        {% if h.status == 'unreachable' %}<br><span class="muted small">{{ h.node_error }}</span>{% endif %}</td>
+    <td style="min-width:150px">{{ load_bar(h.cpu_pct) }}<span class="small">{{ h.cpu_pct|hv_pct }}</span> {{ hv_spark(spark[h.host_id], width=70, height=18, ymax=100, unit='%') }}</td>
+    <td style="min-width:150px">{{ load_bar(h.mem_pct) }}<span class="small">{{ h.mem_used_mb|hv_mb }} of {{ h.memory_total_mb|hv_mb }}</span></td>
+    <td>{{ h.vms_running }} / {{ h.vms }}</td>
+    <td>{{ h.uptime_seconds|hv_dur }}</td>
+    <td class="small">{{ h.model or '' }}{% if h.logical_cpus %}<br>{{ h.logical_cpus }} logical CPUs{% endif %}</td>
+  </tr>
+  {% else %}
+  <tr><td colspan="7">No hosts yet.</td></tr>
+  {% endfor %}
+</table>
+</div>
+{% include "hyperv_dashboard/_live.html" %}
+{% endblock %}

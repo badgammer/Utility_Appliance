@@ -10,6 +10,7 @@ sudo uappctl plugin list
 sudo uappctl plugin enable pa-acme         # Let's Encrypt certificates -> Palo Alto / IIS / this appliance
 sudo uappctl plugin enable ping-monitor    # up/down monitoring with email alerts
 sudo uappctl plugin enable smtp-relay      # mail relay for printers and scanners, delivered through Microsoft 365
+sudo uappctl plugin enable hyperv-dashboard  # read-only Hyper-V / cluster / S2D dashboard, polled over WinRM
 ```
 
 ## Status
@@ -20,10 +21,10 @@ sudo uappctl plugin enable smtp-relay      # mail relay for printers and scanner
 | Job queue and worker | **Done (phase 1).** Timers and buttons queue jobs; `uapp-worker` runs them. Jobs page, retries, timeouts. |
 | `ping-monitor` | **Done (phase 2).** Ping or TCP checks every minute, status page, DOWN and recovered emails, parent devices. See `docs/PING-MONITOR.md`. |
 | `smtp-relay` | **Done (phase 3).** An SMTP relay for devices that cannot authenticate, delivering through Microsoft 365 with the alerts' app registration. Queued on disk, refuses everyone until you list networks. See `docs/SMTP-RELAY.md`. |
-| `hyperv-dashboard` | Planned (phase 4) |
+| `hyperv-dashboard` | **Built (phase 4); the PowerShell node kit has not yet run on a real host.** Live host and VM load, cluster and volume health, storage, orphaned VHD files and hidden checkpoint chains, with email alerts. Pulls from a locked-down JEA endpoint on each host. See `docs/HYPERV-DASHBOARD.md`. |
 | Windows certificate targets | Planned (phase 5): IIS hardening, RD Gateway, Web Access, Broker, RDP listener. See "Roadmap" below. |
 
-Phases 4 and 5 do not depend on each other and can be built in any order.
+Phase 5 does not depend on phase 4.
 
 ## Documentation
 
@@ -33,6 +34,7 @@ Phases 4 and 5 do not depend on each other and can be built in any order.
 | `docs/PLUGINS.md` | Writing a plugin: manifest, lifecycle hooks, `ctx`, background jobs, databases, routine jobs |
 | `docs/PING-MONITOR.md` | The device monitor: how it decides, parents, the ICMP permission, operating it, limits |
 | `docs/SMTP-RELAY.md` | The mail relay: setup, the safety rules, how mail is delivered and retried, limits, operating it |
+| `docs/HYPERV-DASHBOARD.md` | The Hyper-V dashboard: how it works, setting it up, alerts, the run-as rights question, what is and is not tested |
 | `docs/NOTIFICATIONS.md` | The email sender (SMTP and Microsoft 365), rate limiting, every alert each plugin can raise |
 | `docs/MIGRATING-FROM-PA-LE-APP.md` | Moving an existing standalone PA-LE-APP appliance over |
 
@@ -109,11 +111,26 @@ registration already entered on the Notifications page.
 Do not expose port 25 to the Internet. Setup, the safety rules, limits and troubleshooting are in `docs/SMTP-RELAY.md`.
 Console: `sudo uappctl run smtp-relay status`, `... queue`, `... retry --failed`, `... send-test you@example.org`.
 
+## Hyper-V dashboard
+
+Enable `hyperv-dashboard`, install the node kit on each Hyper-V host (download it from **Hyper-V > Nodes**; its `SETUP.md` is the
+walkthrough), then list the hosts and the account to connect with.
+
+- **Read-only and customer-specific.** The collector signs in to a locked-down PowerShell endpoint (JEA) on each host that exposes
+  seven fixed functions and nothing else. The appliance listens on no new port and nothing is installed on the hosts but a small
+  module. There is no MSP console.
+- **Live view.** Host and VM CPU and memory, cluster node state, volume space and redirected I/O, pools and physical disks, with
+  charts from 6 hours to 30 days.
+- **Findings other tools miss.** Disk files no VM uses, change-tracking files whose disk is gone, VMs whose chain contains
+  differencing disks although they have no checkpoints (what a failed backup leaves behind). They are withheld for a cluster until
+  every node is polled, because otherwise every disk of an unlisted node's VMs would look orphaned.
+- **Empty is not "gone".** The storage cmdlets return nothing, not an error, when the run-as account lacks a right. An empty report
+  for storage that was known is refused and the collector is flagged, instead of wiping the data.
+
+Run `sudo uappctl run hyperv-dashboard poll` first: it runs every collector once and prints what each call cost and what failed.
+Details, the alert table, and exactly what has and has not been tested: `docs/HYPERV-DASHBOARD.md`.
+
 ## Roadmap
-
-### Phase 4: `hyperv-dashboard`
-
-A Hyper-V and Windows Server status dashboard fed by a token-authenticated ingest API from per-node collectors.
 
 ### Phase 5: Windows certificate targets (planned, not built)
 
@@ -163,6 +180,7 @@ names are public) and the Windows Server versions in use.
 | Mail relay: messages wait in the queue "rejected the app credentials" | The Microsoft 365 client secret is wrong or has expired. Paste a new secret's **Value** on the Notifications page; held mail is sent immediately. |
 | Mail relay: the daemon is "not running", journal says "Permission denied" on port 25 | The unit lacks the capability to listen below port 1024: `sudo uappctl plugin upgrade smtp-relay` rewrites it. If it says another program is listening, a mail server (postfix) already owns port 25. |
 | Sweeps are not on the Jobs page | They are routine jobs: hidden while they succeed (tick **Show routine jobs**), and shown when one fails. `sudo uappctl run ping-monitor status` shows when the last sweep ran. |
+| Hyper-V dashboard is empty, or says the collector is not running | `sudo uappctl run hyperv-dashboard status`, then `... poll`: it prints the failing call and why (sign-in rejected, no endpoint, certificate not trusted, the module is older than the plugin, the run-as account lacks a right). See the table at the end of `docs/HYPERV-DASHBOARD.md`. |
 | Banner says "The job worker is not running" or jobs sit in `queued` | `sudo uappctl jobs status` (exit 1 if the worker is down), then `sudo systemctl status uapp-worker` and `sudo journalctl -u uapp-worker -n 40`. Start it with `sudo systemctl start uapp-worker`. If the banner says the worker is **paused**, the reason is shown (typically an unreadable `/etc/uapp/plugins.yaml`; fix ownership with `sudo chown -R uapp:uapp /etc/uapp`). Installed before the queue existed? Run `sudo bash ./install.sh` from the current source: it starts the worker and rewrites the plugins' timers (`sudo uappctl plugin refresh-units`). |
 | Scheduled renewal "does nothing" in `systemctl status uapp-plugin-pa-acme-renew` | Timers now only queue a job and exit, so the unit shows a one-line "Queued job #N". The run itself is on the **Jobs** page (or `sudo uappctl jobs list`). |
 | Browser says "refused to connect" after disabling or uninstalling a plugin | Fixed in this version. `plugin disable`/`upgrade`/`uninstall` run as root and left `/etc/uapp/plugins.yaml` root-owned (mode 0600), so the web service (user `uapp`) could not read it and crashed on start. Recover: `sudo chown -R uapp:uapp /etc/uapp /var/lib/uapp /var/log/uapp && sudo systemctl reset-failed uapp-web; sudo systemctl restart uapp-web`. Confirm the cause first with `sudo journalctl -u uapp-web -n 30 --no-pager` (look for `PermissionError ... plugins.yaml`) and `ls -l /etc/uapp`. Now files written by root take their directory's owner, and an unreadable `plugins.yaml` shows a banner in the UI instead of taking it down. |
@@ -190,6 +208,7 @@ uapp/core/                  web shell, auth, email alerts, plugin manager, job q
 uapp/plugins/pa_acme/       certificates: manifest.yaml, web, scripts, DNS + deploy providers
 uapp/plugins/ping_monitor/  device up/down monitor: probes, state machine, sweep, web
 uapp/plugins/smtp_relay/    SMTP relay: policy, message preparation, queue, Graph client, delivery loop, daemon, web
+uapp/plugins/hyperv_dashboard/  Hyper-V dashboard: collector daemon, WinRM transport, ingest, alerts, web, PowerShell node kit
 bin/uappctl                 console wrapper          systemd/    web UI, worker and restart-watcher units
 libexec/                    root-only helpers        install.sh  core installer / updater
 docs/                       design, plugin guide, monitor guide, notifications, migration

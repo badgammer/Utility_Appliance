@@ -1,0 +1,92 @@
+id: hyperv-dashboard
+name: Hyper-V Dashboard
+version: 1.0.0
+api_version: 1
+description: >
+  A read-only dashboard for Hyper-V hosts, failover clusters and Storage Spaces Direct: host and VM health and load, volume
+  space, storage health, and the disk problems that are easy to miss (orphaned VHD files, checkpoint chains left behind by
+  a failed backup). It polls a locked-down JEA endpoint on each node over WinRM; nothing is installed on the nodes except a
+  small PowerShell module, and the appliance never changes anything on them.
+
+requires:
+  python: ["pypsrp>=0.8.1", "requests>=2.31"]
+
+# The collector only makes outbound connections (WinRM to the nodes), so this plugin opens no inbound firewall port.
+ports: []
+
+web: ".web:bp"
+nav:
+  label: Hyper-V
+  endpoint: hyperv_dashboard.overview
+
+# One email per owed alert (or one digest when several arrive at once). Which of these are sent is chosen on the
+# Notifications page. "resolved" is the matching all-clear.
+events:
+  node_unreachable:
+    label: A Hyper-V host stopped answering
+    subject: Hyper-V host UNREACHABLE
+    default: true
+    key_label: Host
+  cluster_problem:
+    label: A cluster node is down, or a volume is offline or in redirected I/O
+    subject: Hyper-V cluster problem
+    default: true
+    key_label: Item
+  capacity:
+    label: A cluster volume is running out of space
+    subject: Hyper-V volume low on space
+    default: true
+    key_label: Volume
+  storage_health:
+    label: A storage pool, virtual disk or physical disk is not healthy
+    subject: Hyper-V storage problem
+    default: true
+    key_label: Item
+  vm_problem:
+    label: A VM is in a critical state or failed in the cluster
+    subject: Hyper-V VM problem
+    default: true
+    key_label: VM
+  collector_failing:
+    label: A collector keeps failing (for example the run-as account lacks a right)
+    subject: Hyper-V collector failing
+    default: true
+    min_hours: 6
+    key_label: Collector
+  findings:
+    label: Disk findings (orphaned VHD files, checkpoint chains left behind)
+    subject: Hyper-V disk finding
+    default: false
+    key_label: Item
+  resolved:
+    label: A Hyper-V alert cleared
+    subject: Hyper-V alert cleared
+    default: true
+    key_label: Item
+
+# run_as: service: these commands open the plugin's database, which must only ever be created by the service account.
+commands:
+  status:
+    entry: ".cli:status"
+    run_as: service
+  poll:
+    entry: ".cli:poll"              # [--only host_state,vm_state,...]
+    run_as: service
+    timeout: 3600
+  test-node:
+    entry: ".cli:test_node"         # [node]
+    run_as: service
+  alerts:
+    entry: ".cli:alerts_cmd"
+    run_as: service
+  findings:
+    entry: ".cli:findings"
+    run_as: service
+
+# A long-running collector: the plugin manager writes its systemd unit, starts it on enable, restarts it on upgrade and
+# stops it on disable. No privileged port: it only talks out.
+services:
+  collector:
+    entry: ".daemon:serve"
+    description: Hyper-V collector
+    stop_timeout: 30

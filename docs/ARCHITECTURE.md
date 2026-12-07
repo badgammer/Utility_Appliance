@@ -227,4 +227,6 @@ startup once (uninstalling a plugin rewrote `plugins.yaml` as root). Two defence
 2. **Phase 2 (done):** `ping-monitor` (`every:` schedules, alert events, per-plugin SQLite state, dashboard widget). See PING-MONITOR.md.
 3. **Phase 3 (done):** `smtp-relay` (a long-running daemon unit, declared ports, shares the Microsoft 365 app registration with core
    alerts). See SMTP-RELAY.md.
-4. **Phase 4:** `hyperv-dashboard` (token-authenticated ingest API for node collectors).
+4. **Phase 4 (built, node kit untested on a real host):** `hyperv-dashboard` (a long-running collector service that pulls from a JEA endpoint
+   on each host over WinRM; per-plugin SQLite with history; an alert state machine with owed email; a PowerShell node kit shipped
+   inside the plugin and downloadable from its UI). See HYPERV-DASHBOARD.md.

@@ -1,0 +1,32 @@
+<style>
+.hv-bar { height: 8px; background: #2a3948; border-radius: 4px; overflow: hidden; min-width: 90px; }
+.hv-bar > i { display: block; height: 100%; background: #3fbf6f; }
+.hv-bar > i.warn { background: #d8a531; }
+.hv-bar > i.crit { background: #e5534b; }
+.hv-grid-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; margin-bottom: 20px; }
+.hv-grid-2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 16px; }
+.hv-spark { vertical-align: middle; }
+.small { font-size: 12px; }
+.hv-chart { margin: 0 0 18px; }
+.hv-chart figcaption { font-size: 13px; color: var(--muted); margin-bottom: 4px; }
+.hv-search { margin-left: auto; align-self: center; }
+.hv-search input { width: 220px; padding: 5px 9px; }
+.hv-kv { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; font-size: 14px; }
+.hv-kv dt { color: var(--muted); }
+.hv-kv dd { margin: 0; }
+.hv-chain { margin: 4px 0 0 0; padding-left: 18px; font-size: 12.5px; }
+.hv-note { padding: 10px 14px; border-radius: 6px; margin-bottom: 14px; font-size: 14px; border: 1px solid var(--border); background: var(--panel-2); }
+@media (max-width: 860px) { .hv-grid-4 { grid-template-columns: repeat(2, 1fr); } .hv-grid-2 { grid-template-columns: 1fr; } }
+</style>
+<nav class="subnav">
+  <a href="{{ url_for('.overview') }}" class="{{ 'active' if active_tab == 'overview' }}">Overview</a>
+  <a href="{{ url_for('.hosts_page') }}" class="{{ 'active' if active_tab == 'hosts' }}">Hosts</a>
+  <a href="{{ url_for('.vms_page') }}" class="{{ 'active' if active_tab == 'vms' }}">VMs</a>
+  <a href="{{ url_for('.storage_page') }}" class="{{ 'active' if active_tab == 'storage' }}">Storage</a>
+  <a href="{{ url_for('.findings_page') }}" class="{{ 'active' if active_tab == 'findings' }}">Findings</a>
+  <a href="{{ url_for('.alerts_page') }}" class="{{ 'active' if active_tab == 'alerts' }}">Alerts{% if hv_open_alerts %} ({{ hv_open_alerts }}){% endif %}</a>
+  <a href="{{ url_for('.collectors_page') }}" class="{{ 'active' if active_tab == 'collectors' }}">Collectors</a>
+  <a href="{{ url_for('.nodes_page') }}" class="{{ 'active' if active_tab == 'nodes' }}">Nodes</a>
+  <a href="{{ url_for('logs', source='hyperv-dashboard') }}">Log</a>
+  <form method="get" action="{{ url_for('.search_page') }}" class="hv-search"><input type="text" name="q" value="{{ request.args.get('q', '') if active_tab == 'search' else '' }}" placeholder="Search VMs, hosts, volumes" aria-label="Search"></form>
+</nav>

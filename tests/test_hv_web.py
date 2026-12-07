@@ -1,0 +1,353 @@
+"""The Hyper-V dashboard web UI: access control, every page against a populated database, forms, the node kit download."""
+import io
+import os
+import re
+import time
+import zipfile
+
+import pytest
+
+from uapp.core import plugin_manager as pm, system
+from uapp.core.web import create_app
+from uapp.plugins.hyperv_dashboard import alerts, config, db, web
+from uapp.plugins.hyperv_dashboard.ingest import Metrics
+import hvfix
+import hvhelp
+from hvfix import T0
+
+PW = "correct-horse-battery"
+BASE = "/p/hyperv-dashboard"
+
+
+@pytest.fixture
+def ui(monkeypatch, tmp_path):
+    pm.enable("hyperv-dashboard", progress=lambda m: None)
+    ctx = pm.context("hyperv-dashboard")
+    ctx.ensure_dirs()
+    hvhelp.world(monkeypatch, tmp_path)
+    app = create_app()
+    c = app.test_client()
+    assert c.post("/setup", data={"username": "admin", "password": PW, "confirm": PW}).status_code == 302
+    assert c.post("/login", data={"username": "admin", "password": PW}).status_code == 302
+    c.ctx, c.tmp, c.mp = ctx, tmp_path, monkeypatch
+    return c
+
+
+@pytest.fixture
+def conn(ui):
+    c = db.connect(ui.ctx)
+    yield c
+    c.close()
+
+
+@pytest.fixture
+def full(ui, conn):
+    "The UI with a populated database: polled once, history for the charts, and the alerts opened (findings need no wait)."
+    cfg = hvhelp.configure(ui.ctx, finding_hours=0)
+    rt = hvhelp.runtime(ui.ctx, conn, cfg)
+    assert all(r.ok for r in rt.poll_once())
+    m = Metrics()
+    for i in range(60):
+        for host in ("hv01", "hv02"):
+            m.put(conn, "host", host, "cpu_pct", T0 + i * 60, 20 + (i % 10), "%")
+            m.put(conn, "host", host, "mem_used_pct", T0 + i * 60, 40 + (i % 5), "%")
+        m.put(conn, "vm", "11111111-0000-0000-0000-000000000001", "cpu_pct", T0 + i * 60, 10 + i % 7, "%")
+        m.put(conn, "vm", "11111111-0000-0000-0000-000000000001", "mem_assigned_mb", T0 + i * 60, 8192, "MB")
+        m.put(conn, "vm", "11111111-0000-0000-0000-000000000001", "mem_demand_mb", T0 + i * 60, 5000 + i, "MB")
+        m.put(conn, "csv", f"{hvfix.CLUSTER_ID}:Cluster Virtual Disk (VMStorage03)", "free_pct", T0 + i * 60, 40 - i * 0.01, "%")
+    alerts.apply(conn, alerts.evaluate(conn, int(time.time()), cfg), int(time.time()))
+    ui.cfg = cfg
+    return ui
+
+
+def tok(c):
+    c.get("/account")
+    with c.session_transaction() as s:
+        return s["csrf_token"]
+
+
+def post(c, path, **data):
+    return c.post(BASE + path, data={"csrf_token": tok(c), **data}, follow_redirects=True)
+
+
+def page(c, path, status=200):
+    r = c.get(BASE + path)
+    assert r.status_code == status, (path, r.status_code)
+    return r.data.decode()
+
+
+GETS = ["/", "/hosts", "/hosts/hv01", "/vms", "/vms/11111111-0000-0000-0000-000000000001", "/storage", "/findings", "/findings/export.csv",
+        "/alerts", "/collectors", "/nodes", "/nodekit.zip", "/search?q=web"]
+
+
+# ------------------------------------------------------------------ access control
+def test_every_page_needs_login_and_posts_need_csrf(ui):
+    anon = create_app().test_client()
+    for path in GETS:
+        r = anon.get(BASE + path)
+        assert r.status_code == 302 and "/login" in r.headers["Location"], path
+    for path in ("/nodes", "/nodes/test", "/alerts/1/ack"):
+        assert anon.post(BASE + path, data={}).status_code == 302, path
+        assert ui.post(BASE + path, data={"node": "x"}).status_code == 400, path
+
+
+def test_nav_entry_and_dashboard_card(full):
+    home = full.get("/").data.decode()
+    assert 'href="/p/hyperv-dashboard/"' in home and "Hosts up" in home and "VMs running" in home and "Open dashboard" in home
+
+
+# ------------------------------------------------------------------ overview
+def test_an_unconfigured_appliance_says_what_to_do(ui):
+    p = page(ui, "/")
+    assert "No nodes are listed yet" in p and "Nothing has been collected yet" in p and f'href="{BASE}/nodes"' in p
+
+
+def test_overview_shows_the_collector_state_and_the_world(full, monkeypatch):
+    p = page(full, "/")
+    assert "collector service is not running" in p
+    monkeypatch.setattr(system, "unit_active", lambda name: True)
+    p = page(full, "/")
+    assert "collector service is not running" not in p and "HV-CL1" in p and "SA01" in p and "standalone host" in p
+    assert re.search(r"3<span[^>]*> / 3</span></div><div class=\"stat-label\">hosts up", p) and "5<span" in p and "open alerts" in p
+    assert 'id="hv-live"' in p and "hv-live-toggle" in p
+    assert "Open alerts" in p and "disk file(s) not attached to any VM" in p
+
+
+def test_overview_warns_about_cluster_hosts_that_are_not_listed(full, conn):
+    conn.execute("DELETE FROM node_status WHERE node='HV02'")
+    assert "cluster reports 1 host(s) that are not in the node list" in page(full, "/")
+
+
+def test_overview_lists_nodes_that_stopped_answering(full, conn):
+    conn.execute("UPDATE node_status SET reachable=0, last_error='did not answer in time' WHERE node='HV02'")
+    p = page(full, "/")
+    assert "Nodes not answering" in p and "did not answer in time" in p
+
+
+# ------------------------------------------------------------------ hosts and VMs
+def test_hosts_page_and_cluster_filter(full):
+    p = page(full, "/hosts")
+    assert all(n in p for n in ("HV01", "HV02", "SA01")) and "PowerEdge R650" in p and "<svg" in p
+    p = page(full, f"/hosts?cluster={hvfix.CLUSTER_ID}")
+    assert "/hosts/hv01" in p and "/hosts/sa01" not in p
+
+
+def test_host_page_shows_facts_charts_vms_and_adapters(full, conn):
+    p = page(full, "/hosts/hv01")
+    assert "PowerEdge R650" in p and "SN-HV01" in p and "Windows Server 2022" in p and "Mellanox ConnectX-5" in p and "25 Gbps" in p
+    assert p.count('class="hv-chart"') == 2 and "web01" in p and "db01" in p and "ConvergedSwitch" in p
+    assert "Collectors for this node" in p
+    p = page(full, "/hosts/hv01?range=7d")
+    assert "<strong>7d</strong>" in p
+    page(full, "/hosts/nope", 404)
+
+
+def test_an_unreachable_host_says_why_on_its_page(full, conn):
+    conn.execute("UPDATE node_status SET reachable=0, last_error='Sign-in was rejected' WHERE node='HV02'")
+    p = page(full, "/hosts/hv02")
+    assert "unreachable" in p and "Sign-in was rejected" in p
+
+
+def test_vm_list_filters_and_sorts(full):
+    p = page(full, "/vms")
+    assert "6 VM(s)" in p and all(n in p for n in ("web01", "db01", "old01", "app01", "hidden01", "lab01"))
+    assert "1 VM(s) match" in page(full, "/vms?q=web")
+    assert "1 VM(s) match" in page(full, "/vms?q=10.0.0.22") and "db01" in page(full, "/vms?q=10.0.0.22")
+    off = page(full, "/vms?state=off")
+    assert "old01" in off and "web01" not in off
+    hidden = page(full, "/vms?flag=hidden")
+    assert "hidden01" in hidden and "web01" not in hidden and "hidden chain" in hidden
+    assert "app01" in page(full, "/vms?host=hv02") and "web01" not in page(full, "/vms?host=hv02")
+    busiest = page(full, "/vms?sort=cpu")
+    assert busiest.index("db01") < busiest.index("web01")
+    assert "match" in page(full, "/vms?state=bogus&sort=bogus&flag=bogus")             # unknown values are ignored, not an error
+    assert "0 VM(s)" in page(full, "/vms?q=%25")                                     # a literal % matches nothing; it is not a wildcard
+
+
+def test_vm_list_pages(full, monkeypatch):
+    monkeypatch.setattr(web.queries, "PER_PAGE", 2)
+    p = page(full, "/vms")
+    assert "1&ndash;6 of 6" not in p
+    from uapp.plugins.hyperv_dashboard import queries
+    rows, total = queries.vms(full_conn(full), per_page=2, page=1)
+    assert total == 6 and len(rows) == 2
+
+
+def full_conn(c):
+    return db.connect(c.ctx)
+
+
+def test_vm_page_shows_the_chain_behind_a_disk_and_the_finding(full):
+    p = page(full, "/vms/22222222-0000-0000-0000-000000000002")                        # hidden01
+    assert "hidden chain" in p and "no checkpoints" in p and "hidden01_A1B2.avhdx" in p and "Differencing" in p and "hidden01.vhdx" in p
+    assert "<ol" in p and "VMStorage03" in p
+    ok = page(full, "/vms/11111111-0000-0000-0000-000000000001")                       # web01
+    assert "Nothing to report" in ok and "10.0.0.21" in ok and "ConvergedSwitch" in ok and ok.count('class="hv-chart"') == 3
+    page(full, "/vms/nope", 404)
+
+
+def test_removed_vms_say_so(full, conn):
+    conn.execute("UPDATE vm SET removed_at=? WHERE name='old01'", (int(time.time()) - 100,))
+    assert "no longer reported" in page(full, "/vms/11111111-0000-0000-0000-000000000003")
+    assert "old01" not in page(full, "/vms")
+
+
+# ------------------------------------------------------------------ storage and findings
+def test_storage_page_shows_volumes_health_and_the_s2d_link(full):
+    p = page(full, "/storage")
+    assert "VMStorage03" in p and "Infrastructure_1" in p and "Storage Spaces Direct" in p and "Mirror" in p and "S2D on HV-CL1" in p
+    assert "hv-bar" in p and "10.0 TB" in p and "Physical disks" in p and "SSD" in p
+    assert "redirected I/O" not in p
+
+
+def test_storage_page_flags_trouble(full, conn):
+    conn.execute("UPDATE csv SET io_mode='FileSystemRedirected', redirected_reason='StorageSpaceRepair', free_bytes=100 WHERE name LIKE '%Infrastructure_1)'")
+    conn.execute("UPDATE physical_disk SET health='Unhealthy', operational='Lost Communication' WHERE disk_id='{pd-HV02-1}'")
+    p = page(full, "/storage")
+    assert "redirected I/O" in p and "StorageSpaceRepair" in p and 'class="crit"' in p and "Lost Communication" in p
+
+
+def test_findings_page_lists_the_planted_problems(full):
+    p = page(full, "/findings")
+    assert "hidden01" in p and "ghost.vhdx" in p and "ghost.vhdx.rct" in p and "480.0 GB" in p.replace("480 GB", "480.0 GB")
+    assert "Download as CSV" in p and "withheld" not in p
+
+
+def test_findings_are_withheld_for_an_incomplete_cluster_and_say_why(full, conn):
+    conn.execute("DELETE FROM node_status WHERE node='HV02'")
+    p = page(full, "/findings")
+    assert "findings are withheld" in p and "HV02 is not in the node list" in p and "ghost.vhdx" not in p
+
+
+def test_csv_export_and_formula_injection(full):
+    r = full.get(BASE + "/findings/export.csv?kind=orphans")
+    assert r.mimetype == "text/csv" and "attachment" in r.headers["Content-Disposition"]
+    lines = r.data.decode().strip().splitlines()
+    assert lines[0].startswith("volume,path,size_bytes") and "ghost.vhdx" in lines[1] and len(lines) == 2
+    assert full.get(BASE + "/findings/export.csv?kind=bogus").status_code == 400
+    assert web._csv_safe("=cmd|' /C calc'!A0") == "'=cmd|' /C calc'!A0" and web._csv_safe("@x") == "'@x" and web._csv_safe("plain") == "plain" and web._csv_safe(None) == ""
+
+
+# ------------------------------------------------------------------ alerts
+def test_alerts_page_and_acknowledge(full, conn):
+    p = page(full, "/alerts")
+    assert "Open (3)" in p and "hidden01" in p and "waiting to send" in p and "not emailed" in p and "Acknowledge" in p
+    assert "Alerts (1)" in p                                                           # the tab counts warning and critical, not info
+    aid = conn.execute("SELECT alert_id FROM alert WHERE rule_key='hidden_chain'").fetchone()[0]
+    assert b"Acknowledged." in post(full, f"/alerts/{aid}/ack").data
+    p = page(full, "/alerts")
+    assert "acknowledged by admin" in p and p.count("Acknowledge</button>") == 2
+    assert b"no longer open" in post(full, "/alerts/9999/ack").data
+    assert conn.execute("SELECT COUNT(*) FROM audit_log WHERE action='alert.acknowledge' AND actor='admin'").fetchone()[0] == 1
+
+
+# ------------------------------------------------------------------ collectors
+def test_collectors_page_shows_timing_failures_and_slow_pollers(full, conn):
+    conn.execute("UPDATE collector_stat SET avg_ms=7000 WHERE node='HV01' AND collector='vm_state'")
+    conn.execute("INSERT INTO collector_run(collector, tier, target_host, started_at, duration_ms, success, error) VALUES('vm_state','fast','HV01',?,5,0,'timeout: did not answer')", (int(time.time()),))
+    p = page(full, "/collectors")
+    assert "host_state" in p and "vhd_scan" in p and "slow for its interval" in p and "did not answer" in p and "answering" in p
+
+
+# ------------------------------------------------------------------ nodes (settings)
+def form(**over):
+    f = {"nodes": "HV01\nHV02\nSA01", "endpoint": "HvDashCollector", "auth": "ntlm", "ssl": "on", "verify_tls": "on", "username": "CORP\\svc", "password": "", "ca_pem": ""}
+    f.update({k: str(v) for k, v in config.DEFAULTS.items() if k in config.LIMITS})
+    f.update(over)
+    return f
+
+
+def test_nodes_page_never_shows_the_saved_password(ui):
+    cfg = config.load(ui.ctx)
+    cfg.update(nodes=["HV01"], username="CORP\\svc", password="hunter2-secret")
+    config.save(ui.ctx, cfg)
+    p = page(ui, "/nodes")
+    assert "hunter2-secret" not in p and "saved; leave blank to keep it" in p and "CORP\\svc" in p and "HV01" in p
+
+
+def test_saving_settings_keeps_the_password_unless_a_new_one_is_given(ui):
+    cfg = config.load(ui.ctx)
+    cfg.update(password="old-secret")
+    config.save(ui.ctx, cfg)
+    assert b"Saved." in post(ui, "/nodes", **form(fast_interval=20)).data
+    saved = config.load(ui.ctx)
+    assert saved["nodes"] == ["HV01", "HV02", "SA01"] and saved["fast_interval"] == 20 and saved["password"] == "old-secret" and saved["username"] == "CORP\\svc"
+    post(ui, "/nodes", **form(password="new-secret"))
+    assert config.load(ui.ctx)["password"] == "new-secret"
+    with db.connect(ui.ctx) as c:
+        assert c.execute("SELECT COUNT(*) FROM audit_log WHERE action='settings.save'").fetchone()[0] == 2
+
+
+def test_invalid_settings_are_reported_and_keep_what_was_typed(ui):
+    r = post(ui, "/nodes", **form(nodes="http://bad host", fast_interval=2, csv_warn_pct=5, csv_crit_pct=10))
+    html = r.data.decode()
+    assert "Not valid host names: http://bad" in html and "between 5 and 300" in html
+    assert 'name="fast_interval" value="2"' in html and re.search(r'<textarea id="f-nodes"[^>]*>http://bad\nhost</textarea>', html)       # what was typed, not what was saved
+    assert config.load(ui.ctx)["nodes"] == []                                           # nothing was saved
+
+
+def test_node_test_button_reports_success_and_each_failure(ui):
+    cfg = config.load(ui.ctx)
+    cfg.update(nodes=["HV01", "HV02"], username="u", password="p")
+    config.save(ui.ctx, cfg)
+    hvhelp.world(ui.mp, ui.tmp, **{"HV02/host_state": "auth: HV02 rejected the sign-in. Check the username and password."})
+    assert b"Connected to HV01 through the endpoint" in post(ui, "/nodes/test", node="HV01").data
+    r = post(ui, "/nodes/test", node="HV02")
+    assert b"HV02 rejected the sign-in" in r.data
+    assert b"not in the saved list" in post(ui, "/nodes/test", node="NOPE").data
+    cfg["password"] = ""
+    config.save(ui.ctx, cfg)
+    assert b"Enter and save the connect account" in post(ui, "/nodes/test", node="HV01").data
+
+
+def test_the_node_kit_downloads_as_a_zip_with_windows_line_endings(ui):
+    r = ui.get(BASE + "/nodekit.zip")
+    assert r.mimetype == "application/zip"
+    z = zipfile.ZipFile(io.BytesIO(r.data))
+    names = set(z.namelist())
+    assert {"HvDash-NodeKit/Install-HvDashNode.ps1", "HvDash-NodeKit/SETUP.md", "HvDash-NodeKit/HvDash.Node/HvDash.Node.psm1",
+            "HvDash-NodeKit/HvDash.Node/HvDash.Node.psd1", "HvDash-NodeKit/HvDash.Node/RoleCapabilities/HvDashCollector.psrc",
+            "HvDash-NodeKit/tools/Invoke-HvDashProbe.ps1"} <= names
+    psm1 = z.read("HvDash-NodeKit/HvDash.Node/HvDash.Node.psm1")
+    assert b"\r\n" in psm1 and b"\n" not in psm1.replace(b"\r\n", b"")
+    assert r.data == ui.get(BASE + "/nodekit.zip").data                                  # the same bytes every time
+
+
+# ------------------------------------------------------------------ search, escaping, failure
+def test_search_finds_vms_hosts_and_volumes(full):
+    p = page(full, "/search?q=web")
+    assert "web01" in p and '/vms/11111111-0000-0000-0000-000000000001' in p
+    assert "HV01" in page(full, "/search?q=hv01") and "VMStorage03" in page(full, "/search?q=VMStorage")
+    assert "No matches" in page(full, "/search?q=zzzz-nothing") and "Type a VM name" in page(full, "/search")
+
+
+def test_everything_from_the_nodes_is_escaped(full, conn):
+    evil = '<img src=x onerror=alert(1)>'
+    conn.execute("UPDATE vm SET name=?, primary_ip=? WHERE name='web01'", (evil, '"><script>alert(2)</script>'))
+    conn.execute("UPDATE host SET os_version=?, model=? WHERE host_id='hv01'", (evil, evil))
+    conn.execute("UPDATE node_status SET last_error=? WHERE node='HV01'", (evil,))
+    conn.execute("UPDATE csv SET redirected_reason=?, io_mode='FileSystemRedirected'", (evil,))
+    conn.execute("UPDATE alert SET message=? WHERE rule_key='hidden_chain'", (evil,))
+    for path in ("/", "/vms", "/vms/11111111-0000-0000-0000-000000000001", "/hosts", "/hosts/hv01", "/storage", "/alerts", "/collectors", "/nodes", "/search?q=img"):
+        p = page(full, path)
+        assert "<img src=x" not in p and "<script>alert(2)" not in p, path
+    assert "&lt;img src=x" in page(full, "/vms")
+
+
+def test_an_unusable_database_is_a_clear_503_and_the_frame_survives(ui):
+    path = db.db_path(ui.ctx)
+    for ext in ("", "-wal", "-shm"):
+        if os.path.exists(path + ext):
+            os.unlink(path + ext)
+    open(path, "wb").write(b"junk" * 100)
+    for p in ("/", "/vms", "/storage", "/alerts", "/nodes"):
+        r = ui.get(BASE + p)
+        assert r.status_code == 503 and b"The dashboard's database could not be used" in r.data and b"Cannot open the dashboard database" in r.data, p
+    assert ui.get("/").status_code == 200                                               # the rest of the appliance still works
+
+
+def test_the_live_refresh_script_is_on_the_live_pages_only(full):
+    for p in ("/", "/hosts", "/vms", "/storage"):
+        html = page(full, p)
+        assert 'id="hv-live"' in html and "X-HV-Live" in html, p
+    assert "X-HV-Live" not in page(full, "/findings")

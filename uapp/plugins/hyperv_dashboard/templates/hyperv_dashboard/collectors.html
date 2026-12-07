@@ -1,0 +1,44 @@
+{% extends "base.html" %}
+{% from "hyperv_dashboard/_macros.html" import badge %}
+{% block title %}Hyper-V collectors{% endblock %}
+{% block content %}
+<h1>Collectors</h1>
+{% set active_tab = "collectors" %}{% include "hyperv_dashboard/_subnav.html" %}
+<p class="muted">What each call to each node costs, and whether it works. This is where a first-run problem shows up: the message on a failing line says what the node (or the network) said.</p>
+<p>Collector service: {% if running %}{{ badge('running', 'ok') }}{% else %}{{ badge('not running', 'err') }} <code>sudo systemctl start uapp-plugin-hyperv-dashboard-collector</code>{% endif %}
+  {% if hb %}&middot; last heartbeat {{ hb.age|hv_dur }} ago, {{ hb.ok }} call(s) recorded and {{ hb.failed }} failed since it started{% if hb.problem %}<br><span class="muted">Idle: {{ hb.problem }}</span>{% endif %}{% endif %}</p>
+
+<h2>Nodes</h2>
+<table>
+  <tr><th>Node</th><th>Host</th><th>State</th><th>Last answered</th><th>Problem</th></tr>
+  {% for n in nodes %}
+  <tr><td>{{ n.node }}</td><td>{{ n.host_name or '-' }}{% if n.cluster_name %}<br><span class="muted small">{{ n.cluster_name }}</span>{% endif %}</td>
+      <td>{% if not n.checked %}{{ badge('not polled yet') }}{% elif n.reachable %}{{ badge('answering', 'ok') }}{% else %}{{ badge('unreachable', 'err') }}{% endif %}</td>
+      <td>{{ n.last_ok|hv_ago }}</td><td class="small">{{ n.last_error or '' }}</td></tr>
+  {% else %}<tr><td colspan="5" class="muted">No nodes listed. Add them under <a href="{{ url_for('.nodes_page') }}">Nodes</a>.</td></tr>{% endfor %}
+</table>
+
+<h2>Timing and outcome per collector</h2>
+<p class="muted small">Host and VM state and the cluster collector are meant to run every {{ cfg.fast_interval }} / {{ cfg.cluster_interval }} seconds. If the average of one of them is more than about half of its interval, lengthen the interval under Nodes: a poll that takes longer than the gap between polls only queues.</p>
+<table>
+  <tr><th>Node</th><th>Collector</th><th>Last</th><th>Average</th><th>On the node</th><th>Size</th><th>OK</th><th>Failed</th><th>Last error</th></tr>
+  {% for s in stats %}
+  {% set interval = cfg.cluster_interval if s.collector == 'cluster_state' else cfg.fast_interval if s.collector in ('host_state', 'vm_state') else none %}
+  <tr>
+    <td>{{ s.node }}</td><td>{{ s.collector }}{% if s.target %}<br><span class="muted small">{{ s.target.split(':')[-1] }}</span>{% endif %}</td>
+    <td>{{ s.last_ms|hv_ms }}</td>
+    <td>{{ s.avg_ms|hv_ms }}{% if interval and s.avg_ms and s.avg_ms > interval * 500 %} {{ badge('slow for its interval', 'warn') }}{% endif %}</td>
+    <td>{{ s.node_ms|hv_ms }}</td><td>{{ ((s.last_bytes or 0) / 1024)|round(0)|int }} KB</td>
+    <td>{{ s.ok_count }}</td><td>{{ s.fail_count }}{% if s.fail_streak %} <span class="muted small">({{ s.fail_streak }} in a row)</span>{% endif %}</td>
+    <td class="small">{{ s.last_error or '' }}{% if s.error_kind %} <span class="muted">[{{ s.error_kind }}]</span>{% endif %}</td>
+  </tr>
+  {% else %}<tr><td colspan="9" class="muted">Nothing has run yet.</td></tr>{% endfor %}
+</table>
+
+<h2>Recent failures</h2>
+<table>
+  <tr><th>When</th><th>Node</th><th>Collector</th><th>Error</th></tr>
+  {% for r in failures %}<tr><td class="muted">{{ r.started_at|hv_ago }}</td><td>{{ r.target_host }}</td><td>{{ r.collector }}</td><td class="small">{{ r.error }}</td></tr>
+  {% else %}<tr><td colspan="4" class="muted">None.</td></tr>{% endfor %}
+</table>
+{% endblock %}

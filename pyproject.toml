@@ -15,7 +15,7 @@ dependencies = [
 include = ["uapp*"]
 
 [tool.setuptools.package-data]
-"*" = ["*.yaml", "*.html", "*.css", "*.sh", "*.md"]
+"*" = ["*.yaml", "*.html", "*.css", "*.sh", "*.md", "*.sql", "*.ps1", "*.psm1", "*.psd1", "*.psrc"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
