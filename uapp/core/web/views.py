@@ -157,6 +157,8 @@ def register(app):
                 "health": plugin_manager.safe_health(m) if enabled else None,
                 "load_error": app.config["PLUGIN_LOAD_ERRORS"].get(pid),
                 "tasks": [f"{t['command']} ({plugin_manager.task_schedule_text(t)})" for t in m.tasks],
+                "services": plugin_manager.services_state(m) if enabled else [],
+                "service_names": sorted(m.services),
             })
         st = plugin_action.get_status()
         running = plugin_action.is_running()

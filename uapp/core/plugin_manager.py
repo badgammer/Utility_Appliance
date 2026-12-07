@@ -42,6 +42,10 @@ MAX_EVERY_SECONDS = 86400
 # A command's successful runs are hidden from the default Jobs list and deleted after this long when it is
 # declared `routine: true` (high-frequency housekeeping such as a once-a-minute sweep). Failures are never routine.
 ROUTINE_KEEP_HOURS = 6
+# Long-running services (manifest `services:`): a daemon the appliance keeps running under systemd.
+SERVICE_NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,29}$")
+DEFAULT_STOP_TIMEOUT = 30
+MAX_STOP_TIMEOUT = 600
 PORT_RE = re.compile(r"^\d{1,5}/(tcp|udp)$")
 UNIT_PREFIX = "uapp-plugin-"
 WEB_UNIT = "uapp-web.service"
@@ -81,6 +85,10 @@ class Manifest:
     @property
     def tasks(self) -> list:
         return list(self.raw.get("tasks") or [])
+
+    @property
+    def services(self) -> dict:
+        return self.raw.get("services") or {}
 
     @property
     def nav(self) -> dict:
@@ -145,7 +153,33 @@ def _validate(raw: dict, directory: str) -> list:
                             f"(between {MIN_EVERY_SECONDS} seconds and 24 hours)")
         if "key" in t and not (isinstance(t["key"], str) and 0 < len(t["key"]) <= 100 and t["key"].isprintable()):
             problems.append(f"task for '{t.get('command')}': key must be a short printable string")
+    problems.extend(_validate_services(raw.get("services"), cmds))
     return problems
+
+
+def _validate_services(services, cmds: dict) -> list:
+    if services is None:
+        return []
+    if not isinstance(services, dict):
+        return ["services must be a mapping of name -> settings"]
+    out = []
+    for name, spec in services.items():
+        if not isinstance(name, str) or not SERVICE_NAME_RE.match(name):
+            out.append(f"service '{name}': the name must be lowercase letters, digits and hyphens (max 30 chars)")
+            continue
+        if name in cmds:
+            out.append(f"service '{name}' has the same name as a command (their systemd units would collide)")
+        if not isinstance(spec, dict) or not isinstance(spec.get("entry"), str) or not spec["entry"].strip():
+            out.append(f"service '{name}' needs an entry such as '.daemon:serve'")
+            continue
+        if "privileged_ports" in spec and not isinstance(spec["privileged_ports"], bool):
+            out.append(f"service '{name}': privileged_ports must be true or false")
+        if "stop_timeout" in spec and not _is_int(spec["stop_timeout"], 5, MAX_STOP_TIMEOUT):
+            out.append(f"service '{name}': stop_timeout must be a whole number of seconds from 5 to {MAX_STOP_TIMEOUT}")
+        if "description" in spec and not (isinstance(spec["description"], str) and len(spec["description"]) <= 100
+                                          and spec["description"].isprintable()):
+            out.append(f"service '{name}': description must be short printable text")
+    return out
 
 
 def every_seconds(value):
@@ -400,6 +434,76 @@ PrivateTmp=true
     return base, service, timer
 
 
+def run_service(plugin_id: str, name: str, argv: list = None) -> int:
+    """Run one of the plugin's manifest services in THIS process, in the foreground, until it returns (a service
+    stops when systemd sends SIGTERM). This is what the generated unit's ExecStart runs."""
+    m = get(plugin_id)
+    spec = m.services.get(name)
+    if spec is None:
+        raise PluginError(f"Plugin '{plugin_id}' has no service '{name}'. "
+                          f"Available: {', '.join(sorted(m.services)) or 'none'}.")
+    return int(resolve(m, spec["entry"])(context(m), list(argv or [])) or 0)
+
+
+def service_unit_name(plugin_id: str, name: str) -> str:
+    return f"{_unit_base(plugin_id, name)}.service"
+
+
+def render_service_unit(m: Manifest, name: str) -> str:
+    """The systemd unit text of one long-running service.
+
+    Same account and sandbox as the web UI and worker. A service that listens on a port below 1024 (SMTP on 25) is
+    given exactly one capability, CAP_NET_BIND_SERVICE, as an AMBIENT capability, which works with NoNewPrivileges
+    and avoids running as root or using a setuid helper. Everything else is dropped."""
+    spec = m.services[name]
+    user = system.service_user()
+    stop = int(spec.get("stop_timeout", DEFAULT_STOP_TIMEOUT))
+    caps = ["AmbientCapabilities=CAP_NET_BIND_SERVICE", "CapabilityBoundingSet=CAP_NET_BIND_SERVICE"] \
+        if spec.get("privileged_ports") else ["CapabilityBoundingSet="]
+    desc = spec.get("description") or name
+    return "\n".join([
+        "[Unit]",
+        f"Description=Utility appliance plugin {m.id}: {desc}",
+        "Wants=network-online.target",
+        "After=network-online.target",
+        "",
+        "[Service]",
+        "Type=simple",
+        f"User={user}",
+        f"Group={user}",
+        f"WorkingDirectory={paths.home()}",
+        f"Environment=PYTHONPATH={paths.home()}",
+        f"Environment=UAPP_HOME={paths.home()}",
+        "Environment=PYTHONDONTWRITEBYTECODE=1",
+        f"Environment=HOME={paths.var()}",
+        f"ExecStart={system.venv_python()} -m uapp serve {m.id} {name}",
+        "Restart=always",
+        "RestartSec=5",
+        f"TimeoutStopSec={stop}",
+        "ProtectSystem=strict",
+        f"ReadWritePaths={paths.etc()} {paths.var()} {paths.log_dir()} {paths.run()}",
+        "ProtectHome=true",
+        "PrivateTmp=true",
+        "NoNewPrivileges=true",
+        "ProtectKernelTunables=true",
+        "ProtectKernelModules=true",
+        "ProtectControlGroups=true",
+        "RestrictSUIDSGID=true",
+        "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX",
+        *caps,
+        "",
+        "[Install]",
+        "WantedBy=multi-user.target",
+        "",
+    ])
+
+
+def services_state(m: Manifest) -> list:
+    """[{'name', 'unit', 'active'}] for the Plugins page. Asks systemd (read-only, works for the service account)."""
+    return [{"name": n, "unit": service_unit_name(m.id, n), "active": system.unit_active(service_unit_name(m.id, n))}
+            for n in sorted(m.services)]
+
+
 # ------------------------------------------------------------------ lifecycle
 
 def _now() -> str:
@@ -484,9 +588,17 @@ def enable(plugin_id: str, progress=print) -> Manifest:
         _step(f"Opening port {port}", system.firewall_open, port)
 
     if system.dry_run():
+        if m.services:
+            progress(f"Would install and start {len(m.services)} service(s): {', '.join(sorted(m.services))}")
         progress("(dry run: plugin hooks not called, state not saved)")
         return m
     _step("Plugin enable()", inst.enable, ctx)
+    if m.services:
+        # After enable(): the plugin's own setup is done before its daemon starts, and ownership (below) is fixed
+        # before the first connection. A failure here leaves the plugin NOT marked enabled, so a retry is safe.
+        _fix_ownership(ctx)
+        progress(f"Starting {', '.join(sorted(m.services))}")
+        _step("Starting services", _install_services, m, True)
     _fix_ownership(ctx)
 
     state = load_state()
@@ -524,6 +636,46 @@ def _remove_tasks(m: Manifest) -> None:
         system.daemon_reload()
 
 
+def _install_services(m: Manifest, restart: bool) -> list:
+    """Write the unit of every manifest service and make sure it is enabled and running. A service whose unit text
+    changed is restarted, and so is every service when `restart` is true (the plugin's code on disk changed, and a
+    running daemon keeps the old code in memory until it restarts). Returns the names that were (re)started."""
+    if not m.services:
+        return []
+    changed = {}
+    for name in m.services:
+        path = os.path.join(system.unit_dir(), service_unit_name(m.id, name))
+        text = render_service_unit(m, name)
+        try:
+            with open(path) as f:
+                changed[name] = f.read() != text
+        except OSError:
+            changed[name] = True
+        system.write_file(path, text)
+    system.daemon_reload()
+    restarted = []
+    for name in m.services:
+        unit = service_unit_name(m.id, name)
+        system.systemctl("enable", "--now", unit)
+        if restart or changed[name]:
+            system.systemctl("restart", unit)
+            restarted.append(name)
+    return restarted
+
+
+def _remove_services(m: Manifest) -> None:
+    for name in m.services:
+        unit = service_unit_name(m.id, name)
+        system.systemctl("disable", "--now", unit, check=False)
+        if not system.dry_run():
+            try:
+                os.remove(os.path.join(system.unit_dir(), unit))
+            except OSError:
+                pass
+    if m.services:
+        system.daemon_reload()
+
+
 def refresh_units(progress=print) -> list:
     """Re-render the timer/service units of every ENABLED plugin from its current manifest. This is what moves an
     appliance installed before the job queue existed from "timers run the command" to "timers queue a job",
@@ -534,10 +686,14 @@ def refresh_units(progress=print) -> list:
     found = discover()
     for pid in sorted(state):
         m = found.get(pid)
-        if m is None or not m.tasks:
+        if m is None or not (m.tasks or m.services):
             continue
-        progress(f"Refreshing {len(m.tasks)} scheduled task(s) of {pid}")
-        _step("Refreshing scheduled tasks", _install_tasks, m)
+        if m.tasks:
+            progress(f"Refreshing {len(m.tasks)} scheduled task(s) of {pid}")
+            _step("Refreshing scheduled tasks", _install_tasks, m)
+        if m.services:
+            progress(f"Refreshing {len(m.services)} service(s) of {pid}")
+            _step("Refreshing services", _install_services, m, False)
         done.append(pid)
     return done
 
@@ -556,6 +712,9 @@ def disable(plugin_id: str, progress=print) -> Manifest:
         progress(f"Warning: plugin disable() raised {type(exc).__name__}: {exc}")
     progress("Stopping scheduled tasks")
     _remove_tasks(m)
+    if m.services:
+        progress(f"Stopping {', '.join(sorted(m.services))}")
+        _remove_services(m)
     still_claimed = _port_claims(exclude=m.id)
     for port in m.ports:
         if port in still_claimed:
@@ -589,6 +748,9 @@ def upgrade(plugin_id: str, progress=print) -> Manifest:
         _fix_ownership(ctx)
     if m.tasks:
         _step("Refreshing scheduled tasks", _install_tasks, m)
+    if m.services:
+        progress(f"Restarting {', '.join(sorted(m.services))} to load the new code")
+        _step("Restarting services", _install_services, m, True)
     for port in m.ports:
         _step(f"Opening port {port}", system.firewall_open, port)
     if system.dry_run():

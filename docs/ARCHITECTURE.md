@@ -184,6 +184,10 @@ and a restart killed them. The job worker (below) removed that.
   `routine: true`: its successful runs are hidden from the Jobs page, ignored by the page's change detector, logged at debug
   level and deleted after 6 hours (the worker prunes hourly). Failures are never routine. The `jobs.db` schema gained a
   `routine` column; `jobs.connect()` runs an idempotent migration, so an appliance upgraded in place keeps its history.
+- **Long-running services (Phase 3).** A manifest `services:` block makes the plugin manager write, enable, restart (on upgrade or a
+  changed unit) and remove a systemd unit for a daemon, the way `tasks:` does for timers. The unit runs `python -m uapp serve
+  <plugin> <service>` as the service account with the same sandbox as the worker; `privileged_ports: true` adds one ambient
+  capability, `CAP_NET_BIND_SERVICE`, for a daemon that must listen below port 1024. See PLUGINS.md.
 - **`run_as: service`.** `uappctl run <plugin> <command>` for a command that declares it, `uappctl plugin status` and
   `uappctl jobs ...` drop to the service account before touching anything, so `sudo uappctl ...` can never create a
   root-owned database or status file.
@@ -221,5 +225,6 @@ startup once (uninstalling a plugin rewrote `plugins.yaml` as root). Two defence
 
 1. **Phase 1 (done):** worker service, SQLite job queue, retries and timeouts, Jobs page.
 2. **Phase 2 (done):** `ping-monitor` (`every:` schedules, alert events, per-plugin SQLite state, dashboard widget). See PING-MONITOR.md.
-3. **Phase 3:** `smtp-relay` (long-running daemon unit, declared ports, shares the Microsoft 365 app registration with core alerts).
+3. **Phase 3 (done):** `smtp-relay` (a long-running daemon unit, declared ports, shares the Microsoft 365 app registration with core
+   alerts). See SMTP-RELAY.md.
 4. **Phase 4:** `hyperv-dashboard` (token-authenticated ingest API for node collectors).

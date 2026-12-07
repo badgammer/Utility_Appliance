@@ -10,6 +10,8 @@ uappctl: the appliance console.
     uappctl plugin refresh-units      re-render every enabled plugin's timers (after updating the code)
     uappctl run <id> <command> [args]   run a plugin command right now, in this terminal (as the service account
                                       when the command's manifest says run_as: service)
+    uappctl serve <id> <service>        run a plugin's long-running service in this terminal (what its systemd unit
+                                      runs; stop the real one first: sudo systemctl stop uapp-plugin-<id>-<service>)
     uappctl jobs list|show|cancel|retry|enqueue|status|worker   the job queue (timers and the web UI use it)
     uappctl webcert status|rollback   the appliance's own web UI certificate
     uappctl notify test | event ...   exercise the email sender
@@ -93,6 +95,15 @@ def _cmd_run(args) -> int:
     from uapp.core import plugin_manager as pm
     try:
         return pm.run_command(args.plugin, args.command, args.args)
+    except pm.PluginError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+
+def _cmd_serve(args) -> int:
+    from uapp.core import plugin_manager as pm
+    try:
+        return pm.run_service(args.plugin, args.service, args.args)
     except pm.PluginError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
@@ -289,6 +300,12 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("args", nargs=argparse.REMAINDER)
     r.set_defaults(fn=_cmd_run)
 
+    sv = sub.add_parser("serve", help="Run a plugin's long-running service in the foreground")
+    sv.add_argument("plugin")
+    sv.add_argument("service")
+    sv.add_argument("args", nargs=argparse.REMAINDER)
+    sv.set_defaults(fn=_cmd_serve)
+
     w = sub.add_parser("webcert", help="The appliance's own web UI certificate")
     wsub = w.add_subparsers(dest="webcert_cmd", required=True)
     wsub.add_parser("status", help="Show the installed certificate and check the live listener")
@@ -316,8 +333,8 @@ def _needs_service_account(args) -> bool:
     """Commands that read or write the appliance's own databases run as the service account, even under sudo:
     `jobs ...`, `plugin status` (it asks plugins for their health, which may open their databases), and any plugin
     command that declares `run_as: service` in its manifest."""
-    if args.cmd == "jobs":
-        return True
+    if args.cmd in ("jobs", "serve"):
+        return True                      # a service runs as the service account, never as root
     if args.cmd == "plugin" and getattr(args, "plugin_cmd", "") == "status":
         return True
     if args.cmd == "run":

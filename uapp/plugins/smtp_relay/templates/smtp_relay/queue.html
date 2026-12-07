@@ -1,0 +1,61 @@
+{% extends "base.html" %}
+{% block title %}Mail relay queue{% endblock %}
+{% block content %}
+<h1>Queue</h1>
+{% set active_tab = "queue" %}
+{% include "smtp_relay/_subnav.html" %}
+<p class="subtitle">Every message the relay has accepted. A message is saved here before the device is told it was accepted, and its body is dropped as soon as Microsoft takes it. Failed messages keep their body so they can be retried.</p>
+
+<form method="get" class="filters">
+  <label for="state" style="margin:0;">Show</label>
+  <select id="state" name="state" onchange="this.form.submit()">
+    <option value="">everything</option>
+    {% for s in states %}<option value="{{ s }}" {% if s == state %}selected{% endif %}>{{ s }}</option>{% endfor %}
+  </select>
+  <noscript><button class="btn btn-secondary btn-small" type="submit">Filter</button></noscript>
+  {% if st.failed %}
+  </form>
+  <form method="post" action="{{ url_for('.retry_all_failed') }}" style="display:inline;">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <button class="btn btn-secondary btn-small" type="submit">Retry all {{ st.failed }} failed</button>
+  </form>
+  {% else %}</form>{% endif %}
+
+<table>
+  <tr><th>#</th><th>When (UTC)</th><th>From &rarr; To</th><th>Subject</th><th>State</th><th></th></tr>
+  {% for r in rows %}
+  <tr>
+    <td class="mono">{{ r.id }}</td>
+    <td class="mono">{{ r.when }}<div class="helptext">{{ r.age }} ago</div></td>
+    <td>{{ r.mailbox }} &rarr; {{ r.to_text }}<div class="helptext">from {{ r.peer or '-' }}</div></td>
+    <td>{{ r.subject }}</td>
+    <td>
+      <span class="badge {{ r.badge }}">{{ r.state }}</span>
+      {% if r.state == 'queued' and r.attempts %}<div class="helptext">tried {{ r.attempts }}x{% if r.next_in %}, next in {{ r.next_in }}{% endif %}</div>{% endif %}
+      {% if r.last_error and r.state in ('queued', 'failed') %}<div class="helptext">{{ r.last_error }}</div>{% endif %}
+    </td>
+    <td>
+      {% if r.state in ('queued', 'failed') %}
+      <form method="post" action="{{ url_for('.item_retry', item_id=r.id) }}" style="display:inline;">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="back" value="{{ state or '' }}">
+        <button class="btn btn-secondary btn-small" type="submit">{{ 'Retry' if r.state == 'failed' else 'Try now' }}</button>
+      </form>
+      {% endif %}
+      {% if r.state != 'sending' %}
+      <form method="post" action="{{ url_for('.item_delete', item_id=r.id) }}" style="display:inline;" onsubmit="return confirm('Delete this message? It will not be sent.');">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="back" value="{{ state or '' }}">
+        <button class="btn btn-danger btn-small" type="submit">Delete</button>
+      </form>
+      {% endif %}
+    </td>
+  </tr>
+  {% else %}
+  <tr><td colspan="6">Nothing here{% if state %} in the {{ state }} state{% endif %}.</td></tr>
+  {% endfor %}
+</table>
+<p>
+  {% if page %}<a href="{{ url_for('.queue', state=state, page=page - 1) }}">&larr; newer</a>{% endif %}
+  {% if more %}<a href="{{ url_for('.queue', state=state, page=page + 1) }}" style="margin-left:12px;">older &rarr;</a>{% endif %}
+</p>
+<p class="helptext">Records are kept {{ '14' }} days by default (Settings). Console: <span class="mono">sudo uappctl run smtp-relay queue</span></p>
+{% endblock %}

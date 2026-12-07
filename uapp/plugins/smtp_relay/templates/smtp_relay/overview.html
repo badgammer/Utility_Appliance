@@ -1,0 +1,83 @@
+{% extends "base.html" %}
+{% block title %}Mail relay{% endblock %}
+{% block content %}
+<style>
+  .sr-counts { display: flex; gap: 14px; flex-wrap: wrap; margin: 6px 0 18px; }
+  .sr-counts .card { margin: 0; padding: 12px 18px; min-width: 110px; }
+</style>
+<h1>Mail relay</h1>
+{% set active_tab = "overview" %}
+{% include "smtp_relay/_subnav.html" %}
+
+{% if hb and hb.auth_error %}
+  <div class="flash flash-error"><strong>Microsoft 365 rejected the relay's credentials, so mail is being held, not lost.</strong>
+    {{ hb.auth_error }} Fix the Microsoft 365 settings on the <a href="{{ url_for('notifications_page') }}">Notifications</a> page; delivery resumes by itself.</div>
+{% elif health.status == 'fail' %}
+  <div class="flash flash-error"><strong>The relay is not working properly.</strong> {{ health.detail }}</div>
+{% elif health.status == 'warn' %}
+  <div class="flash flash-error" style="border-color:var(--warn);color:var(--warn);background:rgba(216,165,49,0.10);">{{ health.detail }}</div>
+{% endif %}
+
+<div class="sr-counts">
+  <div class="card"><div class="stat-value">{{ st.waiting }}</div><div class="stat-label">waiting</div></div>
+  <div class="card"><div class="stat-value" style="color:var(--ok);">{{ st.sent_24h }}</div><div class="stat-label">sent in 24 hours</div></div>
+  <div class="card"><div class="stat-value" style="color:{{ '#ff9b95' if st.failed else 'inherit' }};">{{ st.failed }}</div><div class="stat-label">failed (kept)</div></div>
+  {% if st.oldest_age is not none %}<div class="card"><div class="stat-value">{{ oldest }}</div><div class="stat-label">oldest waiting</div></div>{% endif %}
+</div>
+
+<div class="card">
+  <p>
+    <strong>Daemon:</strong>
+    <span class="badge {{ 'badge-ok' if running else 'badge-err' }}">{{ 'running' if running else 'not running' }}</span>
+    {% if hb %}listening on <span class="mono">{{ hb.bind }}:{{ hb.port }}</span>{% if hb.tls %}, STARTTLS available{% else %}, plain SMTP only (no web certificate to offer){% endif %}{% endif %}
+  </p>
+  <p class="helptext">
+    Sends as <span class="mono">{{ mailbox or '(no sender mailbox set)' }}</span> using the Microsoft 365 app on the
+    <a href="{{ url_for('notifications_page') }}">Notifications</a> page.
+    {% if cfg.allowed_networks %}Allowed networks: <span class="mono">{{ cfg.allowed_networks|join(', ') }}</span>.
+    {% else %}<strong>No networks are allowed yet, so every client is refused.</strong> Add them under <a href="{{ url_for('.settings') }}">Settings</a>.{% endif %}
+    {% if hb %}Since the daemon started: {{ hb.counters.accepted }} accepted, {{ refused }} refused.{% endif %}
+    {% if not running %}<br>Start it with <span class="mono">sudo systemctl start {{ unit }}</span>.{% endif %}
+  </p>
+</div>
+
+<h2>Send a test message</h2>
+<form method="post" action="{{ url_for('.send_test') }}" class="card">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+  <label for="recipient">Recipient</label>
+  <input type="text" id="recipient" name="recipient" placeholder="you@example.com" autocomplete="off">
+  <p class="helptext">Queues a small message straight into the relay (it does not use the SMTP port), sent as {{ mailbox or 'the relay mailbox' }}. The Queue shows whether Microsoft accepted it.</p>
+  <div class="form-actions"><button class="btn" type="submit">Send test</button></div>
+</form>
+
+<h2>Recent messages</h2>
+<table>
+  <tr><th>When (UTC)</th><th>From</th><th>To</th><th>Subject</th><th>State</th></tr>
+  {% for r in recent %}
+  <tr>
+    <td class="mono">{{ r.when }}</td>
+    <td>{{ r.mailbox }}</td>
+    <td>{{ r.to_text }}</td>
+    <td>{{ r.subject }}</td>
+    <td><span class="badge {{ r.badge }}">{{ r.state }}</span>{% if r.state == 'failed' and r.last_error %}<div class="helptext">{{ r.last_error }}</div>{% endif %}</td>
+  </tr>
+  {% else %}
+  <tr><td colspan="5">No messages yet.</td></tr>
+  {% endfor %}
+</table>
+<p class="helptext"><a href="{{ url_for('.queue') }}">Open the full queue</a></p>
+
+<script>
+// Reload when something about the queue changes; ignore errors while the web UI restarts.
+(function () {
+  var sig = {{ signature|tojson }};
+  function poll() {
+    fetch({{ url_for('.status_json')|tojson }}, {credentials: 'same-origin', cache: 'no-store'})
+      .then(function (r) { return r.ok ? r.json() : Promise.reject(); })
+      .then(function (d) { if (d.signature !== sig) { location.reload(); return; } setTimeout(poll, 8000); })
+      .catch(function () { setTimeout(poll, 15000); });
+  }
+  setTimeout(poll, 8000);
+})();
+</script>
+{% endblock %}

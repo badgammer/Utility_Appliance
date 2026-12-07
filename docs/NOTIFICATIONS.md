@@ -57,6 +57,19 @@ uappctl notify event <plugin-id>.<event> --key <subject> --detail "text"     # a
 
 A device behind a down parent is shown as unreachable and sends nothing of its own. Details: `docs/PING-MONITOR.md`.
 
+## smtp-relay alerts
+
+| Alert | When it fires | Default |
+|---|---|---|
+| `smtp-relay.delivery_failed` | The relay could not deliver one or more messages. One summary listing up to 20 (at most every 15 minutes); failures that could not be reported stay owed. | on |
+| `smtp-relay.credentials_rejected` | Microsoft 365 rejected the app's credentials (for example the client secret expired). Messages are held, not failed. At most every 6 hours. | on |
+| `smtp-relay.queue_backlog` | A message has been waiting 30 minutes or more and credentials are not the reason. At most every 6 hours. | on |
+
+The relay uses the Microsoft 365 app registration entered above, so a client secret that expires stops the relay **and** the
+appliance's own emails if they also use Microsoft 365, which means the `credentials_rejected` alert cannot reach you either. To still be
+told, set the alert delivery method to an SMTP server, or watch the plugin's health on the dashboard (it goes red and says why).
+Details: `docs/SMTP-RELAY.md`.
+
 ## pa-acme alerts
 
 | Alert | When it fires | Default |

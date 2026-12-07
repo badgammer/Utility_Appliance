@@ -1,0 +1,52 @@
+{% extends "base.html" %}
+{% block title %}Mail relay settings{% endblock %}
+{% block content %}
+<h1>Relay settings</h1>
+{% set active_tab = "settings" %}
+{% include "smtp_relay/_subnav.html" %}
+{% if not m365_ok %}
+  <div class="flash flash-error">The Microsoft 365 app (tenant ID, client ID and client secret) is not set yet. The relay uses the one on the <a href="{{ url_for('notifications_page') }}">Notifications</a> page; until it is filled in, the relay answers every client with a temporary failure.</div>
+{% endif %}
+<form method="post" class="card">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
+  <h2 style="margin-top:0;">Who may use the relay</h2>
+  <label for="allowed_networks">Allowed networks (one per line, or separated by commas)</label>
+  <textarea id="allowed_networks" name="allowed_networks" rows="4" class="mono" placeholder="10.0.5.0/24&#10;192.168.1.20">{{ lists.allowed_networks }}</textarea>
+  <p class="helptext">Devices are identified by their address; there is no password. <strong>Leave this empty and nobody can send.</strong> List only the networks your printers, scanners and applications are on. The whole Internet (0.0.0.0/0) is refused on purpose.</p>
+
+  <div class="checkbox-row">
+    <input type="checkbox" id="require_tls" name="require_tls" {% if cfg.require_tls %}checked{% endif %}>
+    <label for="require_tls" style="margin:0;">Require STARTTLS before accepting mail</label>
+  </div>
+  <p class="helptext">Many older devices cannot use TLS, so this is off by default. STARTTLS uses the appliance's web certificate when it has one.</p>
+
+  <h2>Who the mail may come from</h2>
+  <p class="helptext">Microsoft 365 will send as <em>any</em> mailbox the app is allowed to. The relay checks the From address so a device cannot send as someone it should not. The relay's own mailbox (<span class="mono">{{ core_mailbox or 'not set on the Notifications page' }}</span>{% if cfg.default_sender %}, or the default sender below{% endif %}) is always allowed.</p>
+  <label for="allowed_senders">Allowed sender addresses or domains (one per line)</label>
+  <textarea id="allowed_senders" name="allowed_senders" rows="3" class="mono" placeholder="scanner@example.com&#10;@example.com">{{ lists.allowed_senders }}</textarea>
+  <label for="sender_policy">A message from any other address</label>
+  <select id="sender_policy" name="sender_policy">
+    <option value="reject" {% if cfg.sender_policy == 'reject' %}selected{% endif %}>is refused</option>
+    <option value="rewrite" {% if cfg.sender_policy == 'rewrite' %}selected{% endif %}>is sent as the default sender instead (the original address goes in Reply-To)</option>
+  </select>
+  <label for="default_sender">Default sender mailbox (optional)</label>
+  <input type="text" id="default_sender" name="default_sender" value="{{ cfg.default_sender }}" placeholder="{{ core_mailbox or 'relay@example.com' }}">
+  <p class="helptext">Used for "sent as the default sender" and for the test message. Blank means the Notifications page's sender mailbox.</p>
+
+  <h2>Who the mail may go to</h2>
+  <label for="allowed_recipient_domains">Only deliver to these domains (optional, one per line)</label>
+  <textarea id="allowed_recipient_domains" name="allowed_recipient_domains" rows="2" class="mono" placeholder="example.com">{{ lists.allowed_recipient_domains }}</textarea>
+  <p class="helptext">Leave blank to allow any recipient. Set it if the devices should only ever mail your own domain.</p>
+
+  <h2>Limits</h2>
+  {% set labels = {'max_message_mb': 'Largest message (MB)', 'max_recipients': 'Recipients per message', 'rate_per_minute': 'Messages per minute to Microsoft 365', 'retry_hours': 'Keep trying a message for (hours)', 'keep_days': 'Keep sent and failed records for (days)'} %}
+  {% for key, (lo, hi, typ) in limits.items() %}
+  <label for="{{ key }}">{{ labels[key] }}</label>
+  <input type="number" id="{{ key }}" name="{{ key }}" min="{{ lo }}" max="{{ hi }}" value="{{ cfg[key] }}">
+  {% endfor %}
+  <p class="helptext">Exchange Online lets one mailbox send 30 messages a minute, and the appliance's own alert emails use the same mailbox, so the default leaves some room. Messages that Microsoft cannot take are retried after 1 minute, 5 minutes, 15 minutes, 1 hour, 4 hours, then every 12 hours, until the time above runs out.</p>
+
+  <div class="form-actions"><button type="submit" class="btn">Save settings</button></div>
+</form>
+{% endblock %}

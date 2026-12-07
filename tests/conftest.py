@@ -61,3 +61,21 @@ def pm_conn(pm_ctx):
     c = db.connect(pm_ctx)
     yield c
     c.close()
+
+
+# ------------------------------------------------------------------ smtp-relay helpers
+@pytest.fixture
+def rl_ctx():
+    """The smtp-relay plugin's context (private dirs created, like the real service would have them)."""
+    from uapp.core import plugin_manager
+    ctx = plugin_manager.context("smtp-relay")
+    ctx.ensure_dirs()
+    return ctx
+
+
+@pytest.fixture
+def rl_conn(rl_ctx):
+    from uapp.plugins.smtp_relay import spool
+    c = spool.connect(rl_ctx)
+    yield c
+    c.close()

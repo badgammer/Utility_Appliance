@@ -9,6 +9,7 @@ sudo bash ./install.sh                 # core: web UI, accounts, email alerts, p
 sudo uappctl plugin list
 sudo uappctl plugin enable pa-acme         # Let's Encrypt certificates -> Palo Alto / IIS / this appliance
 sudo uappctl plugin enable ping-monitor    # up/down monitoring with email alerts
+sudo uappctl plugin enable smtp-relay      # mail relay for printers and scanners, delivered through Microsoft 365
 ```
 
 ## Status
@@ -18,11 +19,11 @@ sudo uappctl plugin enable ping-monitor    # up/down monitoring with email alert
 | `pa-acme` | **Done (phase 0).** The former PA-LE-APP appliance, moved over as plugin number one. Includes a trusted certificate for the appliance's own web UI. |
 | Job queue and worker | **Done (phase 1).** Timers and buttons queue jobs; `uapp-worker` runs them. Jobs page, retries, timeouts. |
 | `ping-monitor` | **Done (phase 2).** Ping or TCP checks every minute, status page, DOWN and recovered emails, parent devices. See `docs/PING-MONITOR.md`. |
-| `smtp-relay` | Planned (phase 3) |
+| `smtp-relay` | **Done (phase 3).** An SMTP relay for devices that cannot authenticate, delivering through Microsoft 365 with the alerts' app registration. Queued on disk, refuses everyone until you list networks. See `docs/SMTP-RELAY.md`. |
 | `hyperv-dashboard` | Planned (phase 4) |
 | Windows certificate targets | Planned (phase 5): IIS hardening, RD Gateway, Web Access, Broker, RDP listener. See "Roadmap" below. |
 
-Phases 3, 4 and 5 do not depend on each other and can be built in any order.
+Phases 4 and 5 do not depend on each other and can be built in any order.
 
 ## Documentation
 
@@ -31,14 +32,15 @@ Phases 3, 4 and 5 do not depend on each other and can be built in any order.
 | `docs/ARCHITECTURE.md` | The design: core and plugin boundary, trust model, job queue, web certificate flow, file ownership |
 | `docs/PLUGINS.md` | Writing a plugin: manifest, lifecycle hooks, `ctx`, background jobs, databases, routine jobs |
 | `docs/PING-MONITOR.md` | The device monitor: how it decides, parents, the ICMP permission, operating it, limits |
+| `docs/SMTP-RELAY.md` | The mail relay: setup, the safety rules, how mail is delivered and retried, limits, operating it |
 | `docs/NOTIFICATIONS.md` | The email sender (SMTP and Microsoft 365), rate limiting, every alert each plugin can raise |
 | `docs/MIGRATING-FROM-PA-LE-APP.md` | Moving an existing standalone PA-LE-APP appliance over |
 
 ## What this repository does and does not give you yet
 
 Phase 0 proves the plugin contract on code that already worked in production. Everything that was
-testable without a real appliance is covered by the test suite (`pytest`, 703 tests; one ICMP test is
-always skipped, which one depends on whether the host allows unprivileged ICMP). Things that
+testable without a real appliance is covered by the test suite (`pytest`, 986 tests; one ICMP test is
+skipped on a host that forbids unprivileged ICMP). Things that
 **have not been run** and need a first pass on a real host:
 
 - `install.sh` on Rocky Linux 10 (syntax-checked only), including the kickstart and the ISO builder
@@ -53,6 +55,10 @@ always skipped, which one depends on whether the host allows unprivileged ICMP).
   were tested against a fake ping socket and the denial path against the real kernel refusal; TCP checks, the sweep, the
   worker and the emails were tested end to end with real sockets), and the `every: 60s` timer under real systemd
   (`OnActiveSec` + `OnUnitActiveSec` + `AccuracySec=1s`; the tests check the unit text and run its command)
+- `smtp-relay` on a real host: **Microsoft 365 itself** (it was tested end to end with a real SMTP client, real sockets and a fake
+  Microsoft Graph, so Graph's actual answers, request size limit and handling of the To header on per-recipient copies are
+  unverified), and the generated unit under real systemd (the ambient capability that lets it listen on port 25, with SELinux
+  enforcing, and firewalld). Send a test message and a blind-copied message to a mailbox you control before pointing real devices at it
 - a real certificate issuance and a real Palo Alto / IIS deployment through the moved code
   (the provider code is unchanged and its original tests pass, but it has not talked to a live firewall or a live
   Windows server from this layout)
@@ -87,12 +93,23 @@ If it does not, the monitor says exactly what to run; TCP checks need nothing. F
 
 Console: `sudo uappctl run ping-monitor status`, `sudo uappctl run ping-monitor sweep --dry-run`.
 
+## Mail relay for printers and scanners
+
+Enable `smtp-relay`, then **Mail relay > Settings**. It listens on port 25 and delivers through Microsoft 365 using the app
+registration already entered on the Notifications page.
+
+- **It refuses everyone until you list the networks your devices are on.** An SMTP relay that works out of the box is an open relay.
+- **The From address is checked.** An unscoped Microsoft 365 `Mail.Send` grant can send as any mailbox; the relay only sends as the
+  addresses or domains you allow, and either refuses anything else or sends it as the relay's own mailbox.
+- **Mail is saved to disk before the device is told it was accepted**, then delivered one message at a time under Microsoft's limits.
+  A Microsoft outage means retries (1 min, 5 min, 15 min, 1 h, 4 h, then every 12 h), not lost mail. A message that can never be
+  delivered is kept and reported in one summary email, never bounced.
+- An **expired client secret** holds mail (it does not fail it), raises one alert, and fixing the secret sends the held mail at once.
+
+Do not expose port 25 to the Internet. Setup, the safety rules, limits and troubleshooting are in `docs/SMTP-RELAY.md`.
+Console: `sudo uappctl run smtp-relay status`, `... queue`, `... retry --failed`, `... send-test you@example.org`.
+
 ## Roadmap
-
-### Phase 3: `smtp-relay`
-
-A long-running mail relay daemon with declared firewall ports, sharing the Microsoft 365 app registration that core
-alerts already use.
 
 ### Phase 4: `hyperv-dashboard`
 
@@ -142,6 +159,9 @@ names are public) and the Windows Server versions in use.
 | `$'\r': command not found`, `bad interpreter: ...^M` | The files have Windows line endings (a Windows checkout or zip). `.gitattributes` now forces LF for scripts. On the host: `sed -i 's/\r$//' install.sh`, then `sudo bash ./install.sh`; the installer fixes the other scripts itself. |
 | New certificate issued but the browser still shows the old one | The UI only loads a certificate when it restarts. Check `systemctl status uapp-web-restart.path` (missing means re-run `sudo bash ./install.sh`), then `sudo uappctl webcert status` (it shows the last apply result and whether the live listener serves the certificate on disk) and `sudo journalctl -u uapp-web-restart -n 30`. Also browse by the hostname, not the IP: a certificate for a name never matches an IP address. |
 | Monitor page says "The monitor is not working properly" or "ICMP is not permitted" | The service account may not send ICMP. Follow the "ICMP permission" section of `docs/PING-MONITOR.md` (`net.ipv4.ping_group_range`). Devices are NOT marked down in the meantime, and TCP checks still work. |
+| Mail relay: device gets "554 5.7.1 Relay access denied", or mail is refused as "not one this relay may send as" | Its address is not under Allowed networks, or its From address is not under Allowed senders (or choose "sent as the default sender"). See `docs/SMTP-RELAY.md`. |
+| Mail relay: messages wait in the queue "rejected the app credentials" | The Microsoft 365 client secret is wrong or has expired. Paste a new secret's **Value** on the Notifications page; held mail is sent immediately. |
+| Mail relay: the daemon is "not running", journal says "Permission denied" on port 25 | The unit lacks the capability to listen below port 1024: `sudo uappctl plugin upgrade smtp-relay` rewrites it. If it says another program is listening, a mail server (postfix) already owns port 25. |
 | Sweeps are not on the Jobs page | They are routine jobs: hidden while they succeed (tick **Show routine jobs**), and shown when one fails. `sudo uappctl run ping-monitor status` shows when the last sweep ran. |
 | Banner says "The job worker is not running" or jobs sit in `queued` | `sudo uappctl jobs status` (exit 1 if the worker is down), then `sudo systemctl status uapp-worker` and `sudo journalctl -u uapp-worker -n 40`. Start it with `sudo systemctl start uapp-worker`. If the banner says the worker is **paused**, the reason is shown (typically an unreadable `/etc/uapp/plugins.yaml`; fix ownership with `sudo chown -R uapp:uapp /etc/uapp`). Installed before the queue existed? Run `sudo bash ./install.sh` from the current source: it starts the worker and rewrites the plugins' timers (`sudo uappctl plugin refresh-units`). |
 | Scheduled renewal "does nothing" in `systemctl status uapp-plugin-pa-acme-renew` | Timers now only queue a job and exit, so the unit shows a one-line "Queued job #N". The run itself is on the **Jobs** page (or `sudo uappctl jobs list`). |
@@ -169,6 +189,7 @@ names are public) and the Windows Server versions in use.
 uapp/core/                  web shell, auth, email alerts, plugin manager, job queue and worker, system updates
 uapp/plugins/pa_acme/       certificates: manifest.yaml, web, scripts, DNS + deploy providers
 uapp/plugins/ping_monitor/  device up/down monitor: probes, state machine, sweep, web
+uapp/plugins/smtp_relay/    SMTP relay: policy, message preparation, queue, Graph client, delivery loop, daemon, web
 bin/uappctl                 console wrapper          systemd/    web UI, worker and restart-watcher units
 libexec/                    root-only helpers        install.sh  core installer / updater
 docs/                       design, plugin guide, monitor guide, notifications, migration

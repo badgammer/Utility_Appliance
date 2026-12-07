@@ -60,6 +60,32 @@ minute, which would let a 60-second timer slip and bunch up. It has no catch-up 
 something that runs every minute); `schedule` timers do catch up (`Persistent=true`). Each tick starts one short Python
 process that queues the job, so keep `every` as long as the work allows.
 
+A plugin that needs a daemon (a mail listener, an API) declares a **service** instead of a timer:
+
+```yaml
+services:
+  daemon:
+    entry: ".daemon:serve"       # python: def serve(ctx, argv) -> int. Runs in the foreground until it gets SIGTERM
+    description: SMTP listener   # optional, shown in the unit and the Plugins page
+    privileged_ports: true       # optional: may listen below port 1024 (see below). Default false
+    stop_timeout: 60             # optional: seconds systemd waits after SIGTERM before killing it (default 30, max 600)
+```
+
+`plugin enable` writes `uapp-plugin-<id>-<name>.service`, enables and starts it; `plugin upgrade` restarts it (a running daemon
+keeps the old code in memory, so bump `version` whenever its code changes); `plugin disable` stops and removes it; and
+`uappctl plugin refresh-units` rewrites it, restarting only if the unit text changed. The Plugins page shows whether each service is
+running. A service name must not equal a command name (their systemd units would collide).
+
+The unit runs `python -m uapp serve <id> <name>` as the service account with `NoNewPrivileges`, `ProtectSystem=strict`,
+`PrivateTmp`, `ProtectHome` and no capabilities. With `privileged_ports: true` it gets exactly one, `CAP_NET_BIND_SERVICE`, as an
+**ambient** capability (that is what lets an unprivileged daemon listen on port 25; it works with `NoNewPrivileges`). Declare the
+port in `ports:` too, so firewalld opens it. Run the same thing by hand with `sudo uappctl serve <id> <name>` (as the service
+account, so it cannot bind a privileged port: pass a high `--port` for debugging, with the real one stopped).
+
+A daemon must follow the same rules as everything else here: open databases only as the service account, never in `install()` (see
+"Databases"), and re-read its settings when they change rather than needing a restart. `smtp-relay` is the worked example
+(`daemon.py` reloads its settings and the Microsoft 365 credentials every second, and a renewed web certificate for STARTTLS).
+
 Relative references starting with `.` resolve inside the plugin package. Invalid manifests are skipped
 and listed on the Plugins page and in `uappctl plugin list`; one bad plugin never hides the others.
 

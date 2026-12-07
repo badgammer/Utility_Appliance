@@ -56,7 +56,8 @@
       <div>{{ r.m.description }}</div>
       {% if r.load_error %}<div class="helptext">{{ r.load_error }}</div>{% endif %}
       {% if r.enabled and r.health and r.health.detail %}<div class="helptext">{{ r.health.detail }}</div>{% endif %}
-      {% if r.tasks %}<div class="helptext">Scheduled: {{ r.tasks|join(', ') }}</div>{% endif %}
+      {% if r.service_names %}<div class="helptext">Runs continuously: {% if r.enabled %}{% for s in r.services %}{{ s.name }} (<span class="{{ 'badge badge-ok' if s.active else 'badge badge-err' }}">{{ 'running' if s.active else 'not running' }}</span>){% if not loop.last %}, {% endif %}{% endfor %}{% else %}{{ r.service_names|join(', ') }}{% endif %}</div>{% endif %}
+        {% if r.tasks %}<div class="helptext">Scheduled: {{ r.tasks|join(', ') }}</div>{% endif %}
       {% if r.m.ports %}<div class="helptext">Opens: {{ r.m.ports|join(', ') }}</div>{% endif %}
       {% if r.m.requires.os_packages or r.m.requires.python %}
         <div class="helptext">Installs: {{ (r.m.requires.os_packages or [])|join(', ') }}{% if r.m.requires.os_packages and r.m.requires.python %}; {% endif %}{{ (r.m.requires.python or [])|join(', ') }}</div>

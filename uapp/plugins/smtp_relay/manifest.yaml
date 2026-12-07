@@ -1,0 +1,68 @@
+id: smtp-relay
+name: SMTP Relay (Microsoft 365)
+version: 1.0.0
+api_version: 1
+description: >
+  Accepts SMTP from devices that cannot do modern mail authentication (printers, scanners, old applications) and
+  delivers it through Microsoft 365, using the same app registration as the appliance's alert emails. Mail is queued on
+  disk before the device is told it was accepted, so a Microsoft outage cannot lose it. Only networks you list may use it.
+
+requires:
+  python: ["aiosmtpd>=1.4.4", "requests>=2.31"]
+
+# SMTP. Who may actually use it is decided by the plugin (allowed networks), not by the firewall rule alone: the rule
+# lets connections reach the daemon, which refuses everyone until networks are listed. Restrict this port further with
+# a firewalld rich rule or zone if you can (see docs/SMTP-RELAY.md).
+ports: ["25/tcp"]
+
+web: ".web:bp"
+nav:
+  label: Mail relay
+  endpoint: smtp_relay.overview
+
+events:
+  delivery_failed:
+    label: Messages the relay could not deliver (one summary email, not one per message)
+    subject: Relay messages FAILED
+    default: true
+    min_hours: 0.25
+    key_label: Messages
+  credentials_rejected:
+    label: Microsoft 365 rejected the relay's credentials (for example the client secret expired)
+    subject: Relay credentials rejected
+    default: true
+    min_hours: 6
+    key_label: App
+  queue_backlog:
+    label: Messages have been waiting a long time in the relay queue
+    subject: Relay queue backed up
+    default: true
+    min_hours: 6
+    key_label: Queue
+
+# run_as: service: these commands open the relay's database, which must only ever be created by the service account.
+commands:
+  status:
+    entry: ".cli:status"
+    run_as: service
+  queue:
+    entry: ".cli:queue"              # [--state S] [-n N]
+    run_as: service
+  retry:
+    entry: ".cli:retry"              # <id> | --failed
+    run_as: service
+  delete:
+    entry: ".cli:delete"             # <id>
+    run_as: service
+  send-test:
+    entry: ".cli:send_test"          # <recipient>
+    run_as: service
+
+# A long-running daemon: the plugin manager writes its systemd unit, starts it on enable, restarts it on upgrade and
+# stops it on disable. privileged_ports gives it the one capability it needs to listen on port 25.
+services:
+  daemon:
+    entry: ".daemon:serve"           # [--port N] [--bind ADDR]
+    description: SMTP listener and delivery loop
+    privileged_ports: true
+    stop_timeout: 60

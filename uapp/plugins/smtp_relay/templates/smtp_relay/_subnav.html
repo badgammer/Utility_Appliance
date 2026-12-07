@@ -1,0 +1,6 @@
+<nav class="subnav">
+  <a href="{{ url_for('.overview') }}" class="{{ 'active' if active_tab == 'overview' }}">Overview</a>
+  <a href="{{ url_for('.queue') }}" class="{{ 'active' if active_tab == 'queue' }}">Queue</a>
+  <a href="{{ url_for('.settings') }}" class="{{ 'active' if active_tab == 'settings' }}">Settings</a>
+  <a href="{{ url_for('logs', source='smtp-relay') }}">Log</a>
+</nav>

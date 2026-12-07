@@ -4,3 +4,5 @@ pytest>=8.0
 dnspython>=2.4
 boto3>=1.34
 pywinrm>=0.4
+# Needed to run smtp-relay's tests
+aiosmtpd>=1.4.4
