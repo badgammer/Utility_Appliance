@@ -23,7 +23,8 @@ class Plugin(BasePlugin):
             hb = db.read_heartbeat(conn)
             t = queries.totals(conn)
             cfg = config.load(ctx)
-            down = [r for r in queries.nodes(conn, cfg["nodes"]) if r["checked"] and not r["reachable"]]
+            listed = queries.nodes(conn, cfg["nodes"])
+            down = [r for r in listed if r["attention"]]
         finally:
             conn.close()
         if hb is None:
@@ -33,8 +34,11 @@ class Plugin(BasePlugin):
         if hb.get("problem"):
             return {"status": "warn", "detail": hb["problem"]}
         if down:
-            names = ", ".join(r["host_name"] or r["node"] for r in down[:4])
-            return {"status": "warn", "detail": f"{len(down)} of {len(cfg['nodes'])} node(s) not answering: {names}."}
+            first = down[0]
+            what = {"unreachable": "not answering", "no_data": "answering but sending no data", "degraded": "answering but with failing collectors"}[first["state"]]
+            why = f" ({first['reason'][:140]})" if first["reason"] else ""
+            more = f" and {len(down) - 1} more" if len(down) > 1 else ""
+            return {"status": "warn", "detail": f"{len(down)} of {len(cfg['nodes'])} node(s) need attention: {first['host_name'] or first['node']} {what}{why}{more}."}
         bad = t["alerts"]["critical"]
         if bad:
             return {"status": "warn", "detail": f"{bad} critical alert(s) open."}

@@ -79,8 +79,13 @@ Hyper-V, **Nodes**:
 
 * **Hosts to poll**: `HV01` (or the IP address you gave `-IPAddress`).
 * **Connect account**: `hvdash-conn` (if it is refused, try `HV01\hvdash-conn`), and the password.
-* **CA certificate to trust**: paste the whole `-----BEGIN CERTIFICATE----- ... -----END CERTIFICATE-----` block the installer printed (it is also in
-  `C:\ProgramData\HvDash\hvdash-HV01.pem`). Leave "Check the node's TLS certificate" ticked.
+* **Certificate**, either way (leave "Check the node's TLS certificate" ticked once it works):
+  * **Easiest: save the host first, then press "Check certificate" next to it.** It shows the certificate the host presents and whether this appliance would accept it, and
+    **Trust this certificate** saves it. Compare the fingerprint it shows with the `SHA-256 fingerprint:` line the installer printed on the host before you trust it.
+  * Or paste the whole `-----BEGIN CERTIFICATE----- ... -----END CERTIFICATE-----` block the installer printed (it is also in `C:\ProgramData\HvDash\hvdash-HV01.pem`) into
+    "CA certificate to trust". Line breaks, indentation and a missing header or footer are forgiven.
+  * The address you list the host by must be **inside** the certificate (that is what `-IPAddress` and `-DnsName` are for). "Check certificate" says so if it is not.
+  * (Advice elsewhere to run `openssl s_client ...` is for the appliance's Linux console; Windows does not have `openssl`. The button does the same.)
 
 Save, press **Test** next to the host, then from the appliance's console run `sudo uappctl run hyperv-dashboard poll`.
 

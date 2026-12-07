@@ -121,7 +121,7 @@ def test_overview_warns_about_cluster_hosts_that_are_not_listed(full, conn):
 def test_overview_lists_nodes_that_stopped_answering(full, conn):
     conn.execute("UPDATE node_status SET reachable=0, last_error='did not answer in time' WHERE node='HV02'")
     p = page(full, "/")
-    assert "Nodes not answering" in p and "did not answer in time" in p
+    assert "Nodes that need attention" in p and "did not answer in time" in p and "unreachable" in p
 
 
 # ------------------------------------------------------------------ hosts and VMs
@@ -507,3 +507,171 @@ def test_a_download_is_recorded_and_does_not_depend_on_the_database(ui, conn):
     open(path, "wb").write(b"junk" * 100)
     r = ui.get(f"{BASE}/installer.ps1?{LOCAL_Q}")
     assert r.status_code == 200 and r.data.startswith(b"#requires")                       # the page needs the database; getting the script does not
+
+
+
+# ------------------------------------------------------------------ why a node shows no data, and the certificate check
+import hvcert  # noqa: E402
+
+
+@pytest.fixture
+def tls_ui(ui, conn, tmp_path):
+    """The UI configured for a host that is really a TLS server on 127.0.0.1 (certificate checking OFF, as it was in the lab)."""
+    made = hvcert.make(["hvhost"], ["127.0.0.1"])
+    srv = hvcert.TlsServer(*made.write(tmp_path))
+    cfg = config.load(ui.ctx)
+    cfg.update(nodes=["127.0.0.1"], port=srv.port, ssl=True, verify_tls=False, username="u", password="p")
+    config.save(ui.ctx, cfg)
+    ui.made, ui.srv = made, srv
+    yield ui
+    srv.close()
+
+
+def post_cert(c, path, **data):
+    return c.post(BASE + path, data={"csrf_token": tok(c), **data})
+
+
+def test_the_certificate_report_shows_what_the_host_presents_and_what_to_do(tls_ui):
+    r = post_cert(tls_ui, "/nodes/cert", node="127.0.0.1")
+    html = r.data.decode()
+    assert r.status_code == 200 and "Certificate of 127.0.0.1" in html and "Not accepted" in html
+    assert tls_ui.made.pem.strip().splitlines()[1] in html and "hvhost" in html and "127.0.0.1 <span class=\"badge badge-ok\">is in the certificate" in html
+    from uapp.plugins.hyperv_dashboard import certs
+    assert certs.fingerprint(tls_ui.made.der) in html and "self-signed" in html
+    assert "Trust this certificate" in html and "SHA-256 fingerprint:" in html
+    assert "Nothing was sent to the host but the start of a TLS handshake" in html
+    assert "Certificate checking is currently <strong>off</strong>" in html
+
+
+def test_trusting_saves_the_certificate_audits_it_and_the_report_then_says_accepted(tls_ui, conn):
+    from uapp.plugins.hyperv_dashboard import certs
+    fp = certs.fingerprint(tls_ui.made.der)
+    r = tls_ui.post(BASE + "/nodes/cert/trust", data={"csrf_token": tok(tls_ui), "node": "127.0.0.1", "fingerprint": fp, "confirm": "1"}, follow_redirects=True)
+    assert b"Trusted. The appliance will now accept the certificate of 127.0.0.1" in r.data and b"Certificate checking is still off" in r.data
+    assert certs.fingerprint(tls_ui.made.der)[:23] in r.data.decode()                                       # the Nodes page now lists what is trusted
+    assert config.load(tls_ui.ctx)["ca_pem"] == tls_ui.made.pem
+    row = conn.execute("SELECT actor, target FROM audit_log WHERE action='certificate.trust'").fetchone()
+    assert row["actor"] == "admin" and fp in row["target"] and "127.0.0.1" in row["target"]
+    again = post_cert(tls_ui, "/nodes/cert", node="127.0.0.1").data.decode()
+    assert "Accepted: the appliance trusts this certificate" in again and "Trust this certificate" not in again and "including this one" in again
+    post_cert(tls_ui, "/nodes/cert/trust", node="127.0.0.1", fingerprint=fp, confirm="1")                     # twice is harmless
+    assert config.load(tls_ui.ctx)["ca_pem"] == tls_ui.made.pem
+
+
+def test_trusting_is_refused_without_the_confirmation_or_for_a_certificate_that_is_not_the_one_shown(tls_ui):
+    from uapp.plugins.hyperv_dashboard import certs
+    fp = certs.fingerprint(tls_ui.made.der)
+    r = tls_ui.post(BASE + "/nodes/cert/trust", data={"csrf_token": tok(tls_ui), "node": "127.0.0.1", "fingerprint": fp}, follow_redirects=True)
+    assert b"Tick the box to confirm" in r.data and config.load(tls_ui.ctx)["ca_pem"] == ""
+    other = certs.fingerprint(hvcert.make(["other"]).der)
+    r = tls_ui.post(BASE + "/nodes/cert/trust", data={"csrf_token": tok(tls_ui), "node": "127.0.0.1", "fingerprint": other, "confirm": "1"}, follow_redirects=True)
+    assert b"is not the one you were shown" in r.data and b"Nothing was saved" in r.data and config.load(tls_ui.ctx)["ca_pem"] == ""
+
+
+def test_a_certificate_for_other_addresses_cannot_be_trusted_even_by_posting_directly(ui, conn, tmp_path):
+    from uapp.plugins.hyperv_dashboard import certs
+    wrong = hvcert.make(["hvhost"], ["10.9.9.9"])
+    srv = hvcert.TlsServer(*wrong.write(tmp_path))
+    try:
+        cfg = config.load(ui.ctx)
+        cfg.update(nodes=["127.0.0.1"], port=srv.port, username="u", password="p")
+        config.save(ui.ctx, cfg)
+        html = post_cert(ui, "/nodes/cert", node="127.0.0.1").data.decode()
+        assert "127.0.0.1 is not one of the names or addresses in the certificate (it has: hvhost, 10.9.9.9)" in html and "Trust this certificate" not in html
+        r = ui.post(BASE + "/nodes/cert/trust", data={"csrf_token": tok(ui), "node": "127.0.0.1", "fingerprint": certs.fingerprint(wrong.der), "confirm": "1"}, follow_redirects=True)
+        assert b"cannot be trusted this way" in r.data and config.load(ui.ctx)["ca_pem"] == ""
+    finally:
+        srv.close()
+
+
+def test_the_certificate_pages_only_connect_to_listed_nodes_and_need_login_and_csrf(tls_ui):
+    anon = create_app().test_client()
+    for path in ("/nodes/cert", "/nodes/cert/trust"):
+        assert anon.post(BASE + path, data={"node": "127.0.0.1"}).status_code == 302
+        assert tls_ui.post(BASE + path, data={"node": "127.0.0.1"}).status_code == 400
+    for path in ("/nodes/cert", "/nodes/cert/trust"):
+        r = tls_ui.post(BASE + path, data={"csrf_token": tok(tls_ui), "node": "10.255.255.1", "fingerprint": "AA", "confirm": "1"}, follow_redirects=True)
+        assert b"not in the saved list" in r.data                                                           # an address typed into the request is never contacted
+    cfg = config.load(tls_ui.ctx)
+    cfg["ssl"] = False
+    config.save(tls_ui.ctx, cfg)
+    assert b"HTTPS is switched off" in tls_ui.post(BASE + "/nodes/cert", data={"csrf_token": tok(tls_ui), "node": "127.0.0.1"}, follow_redirects=True).data
+
+
+def test_a_host_that_cannot_be_reached_gets_a_message_page_not_an_error(tls_ui):
+    cfg = config.load(tls_ui.ctx)
+    cfg["port"] = hvcert.closed_port()
+    config.save(tls_ui.ctx, cfg)
+    r = post_cert(tls_ui, "/nodes/cert", node="127.0.0.1")
+    assert r.status_code == 200 and b"nothing is listening there" in r.data and b"Trust this certificate" not in r.data
+
+
+def test_trusting_one_certificate_does_not_remove_another_already_saved(tls_ui):
+    from uapp.plugins.hyperv_dashboard import certs
+    earlier = hvcert.make(["earlier"])
+    cfg = config.load(tls_ui.ctx)
+    cfg["ca_pem"] = earlier.pem
+    config.save(tls_ui.ctx, cfg)
+    post_cert(tls_ui, "/nodes/cert/trust", node="127.0.0.1", fingerprint=certs.fingerprint(tls_ui.made.der), confirm="1")
+    assert certs.pem_to_ders(config.load(tls_ui.ctx)["ca_pem"]) == [earlier.der, tls_ui.made.der]
+
+
+def test_the_nodes_page_has_a_check_certificate_button_per_host_and_warns_when_checking_is_off(tls_ui):
+    p = tls_ui.get(BASE + "/nodes").data.decode()
+    assert p.count('action="/p/hyperv-dashboard/nodes/cert"') == 1 and "Check certificate" in p
+    assert "Certificate checking is <strong>off</strong>" in p and "Line breaks, indentation and a missing header or footer are forgiven" in p
+
+
+def test_a_pasted_certificate_with_damaged_line_breaks_is_saved_clean_through_the_form(ui):
+    made = hvcert.make(["h"], ["10.0.0.5"])
+    r = post(ui, "/nodes", **form(ca_pem=hvcert.damage(made.pem, "wrap20")))
+    assert b"Saved." in r.data and config.load(ui.ctx)["ca_pem"] == made.pem
+    bad = post(ui, "/nodes", **form(ca_pem=made.pem[:-60]))
+    assert b"CA certificate:" in bad.data and b"damaged" in bad.data or b"END CERTIFICATE" in bad.data
+
+
+# ---- honest node state on the pages
+@pytest.fixture
+def failing_ui(ui, conn, monkeypatch):
+    """A listed host whose every collector replies with an error from the node: reachable, but nothing arrives."""
+    from uapp.core import system
+    monkeypatch.setattr(system, "unit_active", lambda name: True)
+    cfg = hvhelp.configure(ui.ctx, nodes=["SA01"])
+    hvhelp.world(ui.mp, ui.tmp, **{f"SA01/{c}": "collector: Get-HvDashHostState on SA01 failed: Access is denied" for c in
+                                   ("host_state", "vm_state", "host_info", "host_volumes", "vm_inventory", "cluster_state", "storage_health")})
+    rt = hvhelp.runtime(ui.ctx, conn, cfg)
+    rt.poll_once()
+    db.write_heartbeat(conn, {"ts": time.time(), "problem": "", "ok": 0, "failed": 7})
+    return ui
+
+
+def test_the_overview_nodes_and_collectors_pages_do_not_call_a_failing_node_answering(failing_ui):
+    for path in ("/", "/nodes", "/collectors"):
+        html = page(failing_ui, path)
+        assert "answering, but no data is arriving" in html and "Access is denied" in html, path
+        assert ">answering<" not in html, path                                                       # the bare, reassuring word is gone
+    assert "Nodes that need attention" in page(failing_ui, "/") and "Nothing has been collected yet: see" in page(failing_ui, "/")
+
+
+def test_the_hosts_page_lists_a_node_that_has_no_host_data_so_there_is_something_to_see(failing_ui):
+    html = page(failing_ui, "/hosts")
+    assert "Listed nodes with no host data yet" in html and "SA01" in html and "Access is denied" in html and "answering, but no data is arriving" in html
+
+
+def test_the_plugins_dashboard_card_and_health_say_it_too(failing_ui):
+    from uapp.plugins.hyperv_dashboard.plugin import Plugin
+    h = Plugin().health(failing_ui.ctx)
+    assert h["status"] == "warn" and "SA01 answering but sending no data" in h["detail"] and "Access is denied" in h["detail"]
+
+
+def test_a_cluster_host_the_cluster_reports_but_that_sends_nothing_is_not_shown_as_up(ui, conn, monkeypatch):
+    from uapp.core import system
+    monkeypatch.setattr(system, "unit_active", lambda name: True)
+    cfg = hvhelp.configure(ui.ctx, nodes=["HV01", "HV02"])
+    hvhelp.world(ui.mp, ui.tmp, **{f"HV02/{c}": "collector: the service is not running" for c in
+                                   ("host_state", "vm_state", "host_info", "host_volumes", "vm_inventory", "cluster_state", "storage_health", "vhd_scan")})
+    hvhelp.runtime(ui.ctx, conn, cfg).poll_once()
+    html = page(ui, "/hosts")
+    assert "no data" in html and "the service is not running" in html
+    host_page = page(ui, "/hosts/hv02")
+    assert "answers, but no data is arriving from it" in host_page

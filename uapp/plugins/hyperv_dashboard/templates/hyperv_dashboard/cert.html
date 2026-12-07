@@ -1,0 +1,44 @@
+{% extends "base.html" %}
+{% block title %}Certificate of {{ rep.host }}{% endblock %}
+{% block content %}
+<h1>Certificate of {{ rep.host }}</h1>
+{% set active_tab = "nodes" %}{% include "hyperv_dashboard/_subnav.html" %}
+<p class="muted"><a href="{{ url_for('.nodes_page') }}">&larr; Nodes</a> &middot; checked just now by connecting to port {{ rep.port }}. Nothing was sent to the host but the start of a TLS handshake: no sign-in, no password.</p>
+
+{% if not rep.connected %}
+  <div class="flash flash-error">{{ rep.error }}</div>
+{% else %}
+  {% if rep.trusted_now %}<div class="flash flash-success">Accepted: the appliance trusts this certificate for {{ rep.host }}.</div>{% else %}<div class="flash flash-error">Not accepted: the appliance would refuse this certificate for {{ rep.host }}.</div>{% endif %}
+
+  <h2>What to do</h2>
+  <ul>{% for f in rep.findings %}<li>{{ f }}</li>{% endfor %}</ul>
+
+  <h2>The certificate the host presents</h2>
+  <div class="card">
+    <dl class="hv-kv">
+      <dt>Subject</dt><dd class="mono small">{{ rep.subject or '(could not be read)' }}</dd>
+      <dt>Issued by</dt><dd class="mono small">{{ rep.issuer or '-' }}{% if rep.self_signed %} <span class="badge">self-signed</span>{% endif %}</dd>
+      <dt>Names and addresses in it</dt><dd class="mono small">{% if rep.dns is defined %}{% for n in rep.dns %}{{ n }}{% if not loop.last or rep.ips %}, {% endif %}{% endfor %}{{ rep.ips|join(', ') }}{% if not rep.dns and not rep.ips %}none{% endif %}{% else %}(not readable){% endif %}</dd>
+      <dt>You connect to</dt><dd class="mono small">{{ rep.host }} {% if rep.covers_host is true %}<span class="badge badge-ok">is in the certificate</span>{% elif rep.covers_host is false %}<span class="badge badge-err">is NOT in the certificate</span>{% endif %}</dd>
+      <dt>Valid</dt><dd>{{ rep.not_before|hv_day if rep.not_before else '-' }} to {{ rep.not_after|hv_day if rep.not_after else '-' }}{% if rep.expired %} <span class="badge badge-err">expired</span>{% elif rep.not_yet_valid %} <span class="badge badge-err">not valid yet</span>{% endif %}</dd>
+      <dt>Key and signature</dt><dd>{{ rep.key or '-' }}, {{ rep.signature or '-' }}</dd>
+      <dt>SHA-256 fingerprint</dt><dd class="mono small" style="word-break:break-all">{{ rep.fingerprint }}</dd>
+      <dt>Saved on the Nodes page</dt><dd>{% if rep.saved_count %}{{ rep.saved_count }} certificate(s){% if rep.saved_matches %}, <strong>including this one</strong>{% else %}, none of them this one{% endif %}{% else %}none{% endif %}</dd>
+    </dl>
+    {% if not rep.trusted_now and rep.verify_error %}<p class="helptext">The TLS check said: <span class="mono">{{ rep.verify_error }}</span></p>{% endif %}
+  </div>
+
+  {% if rep.can_trust %}
+  <h2>Trust this certificate</h2>
+  <p>Compare the fingerprint above with the one the installer printed on the host (<span class="mono">SHA-256 fingerprint:</span>, or <span class="mono">Get-ChildItem Cert:\LocalMachine\My</span> there). If they are the same, this is the host's own certificate. The appliance then saves it as trusted, and from then on connects only to a host that presents exactly this certificate.</p>
+  <form method="post" action="{{ url_for('.node_cert_trust') }}" class="card">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="node" value="{{ node }}"><input type="hidden" name="fingerprint" value="{{ rep.fingerprint }}">
+    <div class="checkbox-row"><input type="checkbox" id="c-ok" name="confirm" value="1"><label for="c-ok" style="margin:0">The fingerprint matches the one on the host</label></div>
+    <div class="form-actions"><button class="btn" type="submit">Trust this certificate</button></div>
+  </form>
+  {% endif %}
+  {% if not verify_on %}<p class="muted small">Certificate checking is currently <strong>off</strong> on the Nodes page. After trusting the certificate, tick "Check the node's TLS certificate" there and save.</p>{% endif %}
+  <h2>The certificate as text</h2>
+  <textarea rows="8" class="mono" readonly onclick="this.select()">{{ rep.pem }}</textarea>
+{% endif %}
+{% endblock %}

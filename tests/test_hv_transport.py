@@ -254,8 +254,13 @@ def test_no_output_or_several_objects_is_an_error():
     with pytest.raises(TransportError, match="no output"):
         t.invoke("HV01", "host_state")
     t, _l, _c = make([("ok", ["a", "b"])])
-    with pytest.raises(TransportError, match="2 objects"):
+    with pytest.raises(TransportError, match="2 objects and none of them is the collector's JSON"):
         t.invoke("HV01", "host_state")
+
+
+def test_a_stray_object_next_to_the_answer_is_tolerated_through_a_real_call():
+    t, _l, _c = make([("ok", ["Some stray text", json.dumps(hvfix.host_state())])])
+    assert t.invoke("HV01", "host_state")["node"] == "HV01"
 
 
 def test_close_closes_every_session():
@@ -336,6 +341,11 @@ def test_the_role_capability_fault_from_a_real_host_is_recognised_and_says_what_
     assert "Download a new Install-HvDash.ps1" in e.message and "version folder" in e.message
     assert "Unexpected error" not in e.message and len(e.message) < 600                       # the message carries the answer, not a pasted fault
     assert "2150992672" in e.detail                                                           # and the node's raw text is still there for anyone who wants it
+
+
+def test_a_certificate_error_points_at_the_check_certificate_button():
+    e = tp.classify(type("SSLError", (Exception,), {})("certificate verify failed: self-signed certificate"), "hv1", Conn())
+    assert e.kind == "network" and "Check certificate" in e.message and "not trusted" in e.message
 
 
 def test_a_wsman_fault_we_have_no_rule_for_shows_the_nodes_own_words_not_a_truncated_dump():

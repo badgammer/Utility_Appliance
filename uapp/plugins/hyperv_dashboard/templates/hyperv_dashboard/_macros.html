@@ -32,3 +32,14 @@
   {% for r in ranges %}{% if r == rkey %}<strong>{{ r }}</strong>{% else %}<a href="{{ url_for(endpoint, range=r, **{id_name: id_value}) }}">{{ r }}</a>{% endif %}{% if not loop.last %} &middot; {% endif %}{% endfor %}
   </p>
 {% endmacro %}
+
+{# A node's real state: "answering" only when data has arrived. #}
+{% macro node_badge(n) %}<span class="badge{% if n.css %} badge-{{ n.css }}{% endif %}">{{ n.label }}</span>{% endmacro %}
+
+{# Why a node is not healthy, in the node's or the network's own words. #}
+{% macro node_problems(n) %}
+  {% if n.state == 'unreachable' %}{{ n.last_error or 'no details' }}
+  {% elif n.problems %}<ul class="hv-chain" style="margin:0;padding-left:16px">{% for p in n.problems[:6] %}<li><span class="mono">{{ p.collector }}</span>{% if p.target %} <span class="muted">{{ p.target.split(':')[-1] }}</span>{% endif %}: {{ p.error or 'failed' }}{% if p.kind %} <span class="muted">[{{ p.kind }}]</span>{% endif %}</li>{% endfor %}{% if n.problems|length > 6 %}<li class="muted">and {{ n.problems|length - 6 }} more (see Collectors)</li>{% endif %}</ul>
+  {% elif n.state == 'checking' %}<span class="muted">The first answers are still arriving.</span>
+  {% endif %}
+{% endmacro %}

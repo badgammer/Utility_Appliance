@@ -226,7 +226,8 @@ def test_the_probe_takes_a_credential_and_can_scan_a_folder():
 def test_the_setup_guide_covers_a_single_workgroup_host():
     guide = read("SETUP.md")
     for needle in ("workgroup", "-Local", "-ConfigureHttps", "-IPAddress", "Hyper-V Administrators", "-Elevate", "hvdash-conn", "CA certificate to trust", "Enable-PSRemoting",
-                   "Install-HvDash.ps1", "Install on a host", "Unblock-File", "-ExtractTo", "cannot find its role definition", "#4105", "Get-PSSessionCapability"):
+                   "Install-HvDash.ps1", "Install on a host", "Unblock-File", "-ExtractTo", "cannot find its role definition", "#4105", "Get-PSSessionCapability",
+                   "Check certificate", "Trust this certificate", "SHA-256 fingerprint", "openssl s_client"):
         assert needle in guide, needle
 
 
@@ -320,3 +321,10 @@ def test_a_workgroup_install_asks_windows_what_the_endpoint_grants_and_falls_bac
 def test_the_modules_exported_function_count_is_what_the_installer_will_check_for():
     exported = quoted_list(PSD1, "FunctionsToExport")
     assert len(exported) == len(COLLECTORS) and exported == CMDLETS
+
+
+def test_the_plugin_guide_documents_the_node_states_and_the_certificate_tools():
+    guide = open(os.path.join(os.path.dirname(transport.__file__), "..", "..", "..", "docs", "HYPERV-DASHBOARD.md")).read()
+    for needle in ("When a node shows no data", "answering, but no data is arriving", "connected, waiting for the first data", "Certificates (Check certificate",
+                   "Trust this certificate", "OpenSSL does not take someone else's certificate", "172.18.0.19", "`172`", "appliance's Linux console", "Nodes that need attention"):
+        assert needle in guide, needle

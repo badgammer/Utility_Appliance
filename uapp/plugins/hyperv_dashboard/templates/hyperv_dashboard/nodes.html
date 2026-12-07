@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "hyperv_dashboard/_macros.html" import badge %}
+{% from "hyperv_dashboard/_macros.html" import badge, node_badge, node_problems %}
 {% block title %}Hyper-V nodes{% endblock %}
 {% block content %}
 <h1>Nodes</h1>
@@ -55,9 +55,12 @@
       {{ num('call_timeout') }}
     </div>
     <p class="helptext">The connect account should be an ordinary account that is only in the connect group the endpoint was installed with: a domain user, or on a host in a workgroup the local user the installer creates (enter just its name, or <span class="mono">HOSTNAME\hvdash-conn</span>). It cannot log on to a host or run anything but the collectors. NTLM works from this Linux appliance with no extra setup; Kerberos needs the appliance to be configured for your realm. Plain HTTP (port 5985) still encrypts NTLM traffic at the message level, but HTTPS is better.</p>
+    {% if not cfg.verify_tls %}<div class="hv-note" style="margin-top:12px">Certificate checking is <strong>off</strong>: the connection is encrypted, but this appliance does not verify it is talking to the right host. Use <strong>Check certificate</strong> on a host below to trust its certificate, then tick the box.</div>{% endif %}
+    {% if ca_certs %}<p class="small" style="margin-top:10px"><strong>Saved trust ({{ ca_certs|length }}):</strong>
+      {% for c in ca_certs %}<br><span class="mono">{{ c.subject or '(certificate)' }}</span> &middot; expires {{ c.not_after|hv_day if c.not_after else '-' }} &middot; SHA-256 <span class="mono">{{ c.fingerprint[:23] }}...</span>{% endfor %}</p>{% endif %}
     <label for="f-ca">CA certificate to trust (optional, PEM)</label>
     <textarea id="f-ca" name="ca_pem" rows="4" spellcheck="false" placeholder="-----BEGIN CERTIFICATE-----">{{ cfg.ca_pem }}</textarea>
-    <p class="helptext">If the nodes' WinRM certificates come from your own CA, paste its certificate here so they can be checked. Paste a certificate only, never a private key.</p>
+    <p class="helptext">If the nodes' WinRM certificates come from your own CA, paste its certificate here so they can be checked. Paste a certificate only, never a private key. Line breaks, indentation and a missing header or footer are forgiven; anything else that was pasted with it is reported.</p>
   </div>
 
   <div class="card">
@@ -85,8 +88,11 @@
   {% for n in nodes %}
   <tr>
     <td>{{ n.node }}{% if n.host_name and n.host_name|lower != n.node.split('.')[0]|lower %} <span class="muted small">reports itself as {{ n.host_name }}</span>{% endif %}</td>
-    <td>{% if not n.checked %}<span class="muted">not polled yet</span>{% elif n.reachable %}{{ badge('answering', 'ok') }} <span class="muted small">{{ n.last_ok|hv_ago }}</span>{% else %}{{ badge('unreachable', 'err') }} <span class="small">{{ n.last_error }}</span>{% endif %}</td>
-    <td><form method="post" action="{{ url_for('.node_test') }}" class="inline"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="node" value="{{ n.node }}"><button class="btn btn-secondary btn-small" type="submit">Test</button></form></td>
+    <td>{{ node_badge(n) }} {% if n.checked %}<span class="muted small">heard {{ n.last_heard|hv_ago }}</span>{% endif %}<div class="small">{{ node_problems(n) }}</div></td>
+    <td style="white-space:nowrap">
+      <form method="post" action="{{ url_for('.node_test') }}" class="inline"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="node" value="{{ n.node }}"><button class="btn btn-secondary btn-small" type="submit">Test</button></form>
+      <form method="post" action="{{ url_for('.node_cert') }}" class="inline"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="node" value="{{ n.node }}"><button class="btn btn-secondary btn-small" type="submit" title="Shows the certificate this host presents and why it is or is not accepted">Check certificate</button></form>
+    </td>
   </tr>
   {% else %}<tr><td colspan="3" class="muted">Save a node list first.</td></tr>{% endfor %}
 </table>

@@ -233,11 +233,14 @@ if ($isLocal -and $ConfigureHttps) {
         $pemPath = Join-Path $pemDir "hvdash-$($env:COMPUTERNAME).pem"
         $b64 = [Convert]::ToBase64String($cert.RawData, [Base64FormattingOptions]::InsertLineBreaks)
         "-----BEGIN CERTIFICATE-----`r`n$b64`r`n-----END CERTIFICATE-----" | Set-Content -Path $pemPath -Encoding ascii
+        # The same fingerprint the appliance's "Check certificate" shows, so the two can be compared before the certificate is trusted.
+        $fingerprint = [System.BitConverter]::ToString([System.Security.Cryptography.SHA256]::Create().ComputeHash($cert.RawData)).Replace('-', ':')
 
         $shown = (@($names) + @($IPAddress)) | Where-Object { $_ }
         Write-Host ''
         Write-Host "HTTPS listener created for: $($shown -join ', '). Certificate saved to $pemPath"
-        Write-Host 'On the appliance, Hyper-V > Nodes, paste this into "CA certificate to trust":'
+        Write-Host "SHA-256 fingerprint: $fingerprint"
+        Write-Host 'On the appliance, Hyper-V > Nodes, either press "Check certificate" next to this host and compare that fingerprint, or paste this into "CA certificate to trust":'
         Write-Host ''
         Get-Content $pemPath | Write-Host
     }

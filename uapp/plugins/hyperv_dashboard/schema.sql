@@ -13,7 +13,7 @@
 --   csv                + is_system, and backing_type 'local': a standalone host's own disks are stored as volumes too, so the
 --                      same space alerts, VHD scan and findings work for a host with no cluster.
 -- The DDL is idempotent (IF NOT EXISTS; views are dropped and recreated). PRAGMAs are set by db.connect().
--- Version 2 added csv.is_system: db.connect() adds it to a version-1 database (CREATE TABLE IF NOT EXISTS cannot).
+-- Version 2 added csv.is_system, version 3 added node_status.last_contact: db.connect() adds them to an older database (CREATE TABLE IF NOT EXISTS cannot).
 
 -- ---------------------------------------------------------------- housekeeping
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
@@ -384,7 +384,8 @@ CREATE TABLE IF NOT EXISTS node_status (
   reachable     INTEGER NOT NULL DEFAULT 0,
   checked       INTEGER NOT NULL DEFAULT 0, -- has been polled at least once
   last_attempt  INTEGER,
-  last_ok       INTEGER,
+  last_ok       INTEGER,                    -- the last time a collector call SUCCEEDED (data arrived)
+  last_contact  INTEGER,                    -- the last time the node REPLIED at all, even if the collector then failed
   fail_count    INTEGER NOT NULL DEFAULT 0, -- consecutive connectivity failures
   last_error    TEXT,
   error_kind    TEXT

@@ -1,4 +1,6 @@
 """Settings: validation in, safe fallbacks out, secrets kept."""
+import re
+
 import pytest
 
 from uapp.plugins.hyperv_dashboard import config
@@ -72,18 +74,19 @@ def test_form_keeps_the_stored_password_when_blank_and_replaces_it_when_given():
 @pytest.mark.parametrize("over,needle", [
     ({"nodes": "http://x"}, "Not valid host names"), ({"endpoint": "a b"}, "Endpoint name"), ({"auth": "basic"}, "sign-in method"),
     ({"port": "99999"}, "between 1 and 65535"), ({"fast_interval": "2"}, "between 5 and 300"), ({"fast_interval": "abc"}, "whole number"),
-    ({"csv_warn_pct": "5", "csv_crit_pct": "10"}, "critical free-space level must be lower"), ({"ca_pem": "hello"}, "PEM certificates"),
-    ({"ca_pem": "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----"}, "PEM certificates"), ({"username": "a" * 200}, "too long"),
+    ({"csv_warn_pct": "5", "csv_crit_pct": "10"}, "critical free-space level must be lower"), ({"ca_pem": "hello"}, "damaged|not part|X.509"),
+    ({"ca_pem": "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----"}, "private key"), ({"username": "a" * 200}, "too long"),
 ])
 def test_form_errors_save_nothing(over, needle):
     cfg, errors = config.from_form(good_form(**over), dict(config.DEFAULTS))
-    assert any(needle in e for e in errors), errors
+    assert any(re.search(needle, e) for e in errors), errors
 
 
 def test_a_ca_certificate_is_accepted_and_normalised():
-    pem = "-----BEGIN CERTIFICATE-----\r\nMIIBkTCB+wIJAKHBfpegPjMCMA0GCSqGSIb3DQEBCwUA\r\n-----END CERTIFICATE-----"
+    from hvcert import make
+    pem = make(["hv1"], ["10.0.0.5"]).pem.replace("\n", "\r\n")
     cfg, errors = config.from_form(good_form(ca_pem=pem), dict(config.DEFAULTS))
-    assert errors == [] and "\r" not in cfg["ca_pem"] and cfg["ca_pem"].endswith("-----END CERTIFICATE-----\n")
+    assert errors == [] and "\r" not in cfg["ca_pem"] and cfg["ca_pem"].startswith("-----BEGIN CERTIFICATE-----\n") and cfg["ca_pem"].endswith("-----END CERTIFICATE-----\n")
 
 
 def test_unticked_boxes_turn_the_option_off():

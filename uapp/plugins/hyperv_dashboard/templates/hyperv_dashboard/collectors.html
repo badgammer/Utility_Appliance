@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "hyperv_dashboard/_macros.html" import badge %}
+{% from "hyperv_dashboard/_macros.html" import badge, node_badge, node_problems %}
 {% block title %}Hyper-V collectors{% endblock %}
 {% block content %}
 <h1>Collectors</h1>
@@ -10,12 +10,12 @@
 
 <h2>Nodes</h2>
 <table>
-  <tr><th>Node</th><th>Host</th><th>State</th><th>Last answered</th><th>Problem</th></tr>
+  <tr><th>Node</th><th>Host</th><th>State</th><th>Last heard from</th><th>Last data</th><th>What is wrong</th></tr>
   {% for n in nodes %}
   <tr><td>{{ n.node }}</td><td>{{ n.host_name or '-' }}{% if n.cluster_name %}<br><span class="muted small">{{ n.cluster_name }}</span>{% endif %}</td>
-      <td>{% if not n.checked %}{{ badge('not polled yet') }}{% elif n.reachable %}{{ badge('answering', 'ok') }}{% else %}{{ badge('unreachable', 'err') }}{% endif %}</td>
-      <td>{{ n.last_ok|hv_ago }}</td><td class="small">{{ n.last_error or '' }}</td></tr>
-  {% else %}<tr><td colspan="5" class="muted">No nodes listed. Add them under <a href="{{ url_for('.nodes_page') }}">Nodes</a>.</td></tr>{% endfor %}
+      <td>{{ node_badge(n) }}</td>
+      <td>{{ n.last_heard|hv_ago }}</td><td>{{ n.last_ok|hv_ago }}</td><td class="small">{{ node_problems(n) }}</td></tr>
+  {% else %}<tr><td colspan="6" class="muted">No nodes listed. Add them under <a href="{{ url_for('.nodes_page') }}">Nodes</a>.</td></tr>{% endfor %}
 </table>
 
 <h2>Timing and outcome per collector</h2>

@@ -171,6 +171,49 @@ Two things are deliberately **not** alerted: a host that is unreachable raises o
 the cluster; and findings for a cluster the appliance cannot fully see (above). The 2-hour wait on disk findings exists because
 a running backup legitimately creates and removes differencing disks for a while.
 
+## When a node shows no data
+
+A node is only called **answering** when data has actually arrived from it. The Overview, Nodes, Collectors and Hosts pages, the dashboard card, the plugin's health and
+`uappctl run hyperv-dashboard status` all use the same five states:
+
+| State | Meaning | Where to look |
+|---|---|---|
+| **not polled yet** | Nothing has been asked of it yet. | Wait a few seconds; check the collector is running. |
+| **connected, waiting for the first data** | It replied; the first answers are arriving. | Nothing, briefly. |
+| **answering** | Data is arriving and nothing is failing. | |
+| **answering, some collectors failing** | Data arrives, but one or more collectors keep failing (twice in a row, or never worked). | The reason is listed under the node, in the node's own words. |
+| **answering, but no data is arriving** | The sign-in works and the endpoint exists, but the host collector fails every time, so there is nothing for this host. | The reason is on the Overview ("Nodes that need attention"), Nodes and Collectors pages. |
+| **unreachable** | The call did not get through (network, sign-in, certificate, endpoint). | The reason is shown; for a certificate, use **Check certificate**. |
+
+Earlier versions said "answering" whenever a call got a reply, even an error, and cleared the node's last error when that happened: a host whose every collector failed looked
+healthy and the reason was only in a table on the Collectors page. Two consequences were also fixed: such a node no longer counts as "recently heard from" for the
+purposes of deleting its VMs (a host whose VM list cannot be read is never taken as having none), and the Hosts page no longer shows a clustered node as **up** (what the
+cluster says) when nothing at all is arriving from the node itself.
+
+A host listed by **IP address** is matched to its volumes by what the host itself reports as its name. (Earlier it was matched by cutting the address at its first dot, so
+`172.18.0.19` became `172` and its volumes were never scanned.)
+
+## Certificates (Check certificate, Trust this certificate)
+
+Connections to a node are HTTPS and the certificate is checked. When that fails, "not trusted" says little. On **Hyper-V > Nodes**, **Check certificate** next to a host connects, takes
+the certificate the host presents (a bare TLS handshake: no sign-in, no password, nothing sent) and says, in plain words:
+
+- whether **the name or address you list the host by is in the certificate**: this is the usual cause. A certificate is only accepted for the names and addresses inside it, so if you
+  list the host as `172.18.0.19` the certificate must carry that address (the installer's `-IPAddress`), or list the host by a name that is in it;
+- whether it has **expired** or is **not valid yet**, whether it is marked for server authentication, and who issued it;
+- whether the certificate you saved is **the same one** the host presents (compared by SHA-256 fingerprint), or an older one, or another host's.
+
+If the certificate is **self-signed**, covers the host's address and is within its dates, **Trust this certificate** saves it as trusted: no pasting. Before it does, compare the fingerprint
+shown with the one the installer printed on the host (`SHA-256 fingerprint:`): a certificate fetched over a connection that is not yet verified proves only that the same certificate is
+there now, so the fingerprint is the check that it is the host's own. Trusting fetches the certificate again and refuses if it changed. A certificate issued by a certificate authority is
+not trusted this way (OpenSSL does not take someone else's certificate as its own trust anchor): paste the **authority's** certificate instead.
+
+Pasting also got more forgiving: line breaks of any length, indentation, Windows line endings, text around the certificate (a prompt), several certificates, and a certificate copied without its
+BEGIN/END lines are all accepted and stored clean. A certificate that is cut short, altered, or something else is refused with the reason, and a private key is always refused.
+
+The commands `openssl s_client ...` that appear in some troubleshooting advice are for the **appliance's Linux console**, not for the Windows host (Windows has no `openssl`); the Check
+certificate button does the same job without a console.
+
 ## Rights for the run-as account (an open item, deliberately visible)
 
 The run-as account starts with local *Hyper-V Administrators* and read-only cluster access. **The storage cmdlets (pools, virtual
@@ -259,13 +302,14 @@ with a real TLS server on Python 3.12). **Not tested, because it needs a Windows
 | "has no 'HvDashCollector' endpoint" | `Install-HvDashNode.ps1` has not been run on that host, or the endpoint name differs from the Nodes page. |
 | "certificate ... is not trusted" | Paste the issuing CA's certificate on the Nodes page, or (lab only) untick the certificate check. |
 | "Could not reach ... on port 5986" | No HTTPS WinRM listener on the host, or a firewall in the way. Try untick HTTPS and port 5985. |
+| "answering, but no data is arriving" | The node replies but its collectors fail. The reason is under the node on the Overview ("Nodes that need attention") and on the Collectors page. Typical: a function errors under the endpoint's restricted account (try `-Elevate`), or the node module is older than the appliance (re-run the installer). On the host, `Import-Module HvDash.Node -Force; Get-HvDashHostState -Json` shows whether the module itself works. |
 | "accepted the sign-in ... but the endpoint cannot find its role definition (HvDashCollector.psrc)" | Windows does not search module **version folders** for a JEA role definition (PowerShell issue #4105), and installers before plugin 1.1.1 installed the module in one. Download a new `Install-HvDash.ps1` and run it again; it replaces the old copy and checks the role definition is findable. A by-hand repair is in the node kit's SETUP.md, section 6. |
 | "The term 'Get-HvDashHostInfo' is not recognized" | The node's module is older than the appliance's. Re-run the installer from the current kit. |
 | "answer says it came from ..." | The node list holds an alias. List the host by its own name. |
 | Storage is empty and Collectors shows `storage_health` failing "the run-as account probably lacks the rights" | See "Rights for the run-as account". |
 | A VM is missing | Its host is not in the node list. |
 | Workgroup host: "rejected the sign-in" | Try the other form of the account name (`hvdash-conn` or `HOSTNAME\hvdash-conn`); check the password; check the installer's "Who may open the endpoint" line names the local group. |
-| Workgroup host: "certificate ... is not trusted" or a name mismatch | The certificate was not pasted, or the host is listed by a name or address that is not in it. Re-run the installer with `-ConfigureHttps -DnsName <name> -IPAddress <address>` (an existing listener is left alone: remove it first), and paste the new certificate. |
+| Workgroup host: "certificate ... is not trusted" or a name mismatch | Press **Check certificate** on the Nodes page: it says whether the address you list the host by is in the certificate, whether the saved certificate is the one the host presents, and the dates. Then either **Trust this certificate**, or, if the address is not in it, re-run the installer with `-ConfigureHttps -DnsName <name> -IPAddress <address>` (an existing listener is left alone: remove it first) and trust the new one. |
 | A single host shows no Findings | The Nodes page says which folders are searched: if it says "nothing yet", the first VM inventory has not arrived; if your VMs are somewhere the guess misses, add the folder there. |
 | "Findings are withheld" | Some node of the cluster is not listed or has not delivered its first VM inventory yet (about a minute). |
 | Numbers look stale | Collectors page: a collector failing, or one slower than its interval. |

@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "hyperv_dashboard/_macros.html" import badge, sev, space_bar %}
+{% from "hyperv_dashboard/_macros.html" import badge, sev, space_bar, node_badge, node_problems %}
 {% block title %}Hyper-V{% endblock %}
 {% block content %}
 <h1>Hyper-V</h1>
@@ -39,7 +39,7 @@
       <td>{% if c.alerts %}<a href="{{ url_for('.alerts_page') }}">{{ c.alerts }}</a>{% else %}<span class="muted">none</span>{% endif %}</td>
     </tr>
     {% else %}
-    <tr><td colspan="6">Nothing has been collected yet. {% if not problem %}The first results appear within a few seconds of the collector starting. Run <code>sudo uappctl run hyperv-dashboard poll</code> to see exactly what each node says.{% endif %}</td></tr>
+    <tr><td colspan="6">{% if nodes|selectattr('attention')|list %}Nothing has been collected yet: see <strong>Nodes that need attention</strong> below for why. {% else %}Nothing has been collected yet. {% endif %}{% if not problem %}The first results appear within a few seconds of the collector starting. Run <code>sudo uappctl run hyperv-dashboard poll</code> to see exactly what each node says.{% endif %}</td></tr>
     {% endfor %}
   </table>
 
@@ -54,13 +54,14 @@
   </table>
   {% if t.alerts.critical + t.alerts.warning + t.alerts.info > alerts|length %}<p class="muted small"><a href="{{ url_for('.alerts_page') }}">All alerts</a></p>{% endif %}
 
-  {% set bad = nodes|selectattr('checked')|rejectattr('reachable')|list %}
+  {% set bad = nodes|selectattr('attention')|list %}
   {% if bad %}
-  <h2>Nodes not answering</h2>
+  <h2>Nodes that need attention</h2>
   <table>
-    <tr><th>Node</th><th>Last answered</th><th>Problem</th></tr>
-    {% for n in bad %}<tr><td>{{ n.node }}</td><td>{{ n.last_ok|hv_ago }}</td><td>{{ n.last_error }}</td></tr>{% endfor %}
+    <tr><th>Node</th><th>State</th><th>Last heard from</th><th>What the node (or the network) said</th></tr>
+    {% for n in bad %}<tr><td>{{ n.node }}</td><td>{{ node_badge(n) }}</td><td>{{ n.last_heard|hv_ago }}</td><td class="small">{{ node_problems(n) }}</td></tr>{% endfor %}
   </table>
+  <p class="muted small">Full detail, and what each collector costs, is on the <a href="{{ url_for('.collectors_page') }}">Collectors</a> page.{% if bad|selectattr('state', 'equalto', 'unreachable')|list %} For a certificate problem, use <strong>Check certificate</strong> on the <a href="{{ url_for('.nodes_page') }}">Nodes</a> page.{% endif %}</p>
   {% endif %}
 </div>
 {% include "hyperv_dashboard/_live.html" %}

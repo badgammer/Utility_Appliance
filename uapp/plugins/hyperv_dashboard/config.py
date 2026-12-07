@@ -11,6 +11,7 @@ instead of breaking the collector.
 import copy
 import re
 
+from uapp.plugins.hyperv_dashboard import certs
 from uapp.plugins.hyperv_dashboard.model import check_scan_folder, short_name
 
 MAX_NODES = 64
@@ -73,8 +74,6 @@ AUTHS = ("ntlm", "negotiate", "kerberos")
 
 _ENDPOINT_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _LABEL_RE = re.compile(r"^[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?$")
-_PEM_RE = re.compile(r"-----BEGIN CERTIFICATE-----[A-Za-z0-9+/=\s]+-----END CERTIFICATE-----")
-MAX_PEM = 24000
 
 
 class ConfigError(ValueError):
@@ -174,14 +173,11 @@ def clean_username(value: str) -> str:
 
 
 def clean_pem(value: str) -> str:
-    pem = str(value or "").replace("\r\n", "\n").strip()
-    if not pem:
-        return ""
-    if len(pem) > MAX_PEM:
-        raise ConfigError("The certificate text is too long.")
-    if not _PEM_RE.search(pem) or "PRIVATE KEY" in pem:
-        raise ConfigError("Paste one or more PEM certificates (-----BEGIN CERTIFICATE-----). Never paste a private key.")
-    return pem + "\n"
+    """Pasted certificate text as clean PEM (see certs.normalize_pem for what it forgives). Raises ConfigError saying what is wrong."""
+    try:
+        return certs.normalize_pem(value)
+    except certs.CertError as exc:
+        raise ConfigError(str(exc)) from None
 
 
 def _valid_nodes(items) -> list:

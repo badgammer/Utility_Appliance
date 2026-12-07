@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "hyperv_dashboard/_macros.html" import badge, load_bar %}
+{% from "hyperv_dashboard/_macros.html" import badge, load_bar, node_badge, node_problems %}
 {% block title %}Hyper-V hosts{% endblock %}
 {% block content %}
 <h1>Hosts</h1>
@@ -16,7 +16,7 @@
   <tr>
     <td><a href="{{ url_for('.host_page', host_id=h.host_id) }}">{{ h.name }}</a><br><span class="muted small">{{ h.cluster_name }}{% if not h.node %} &middot; not in the node list{% endif %}</span></td>
     <td>{{ badge(h.status, h.css) }}{% if h.drain_status and h.drain_status not in ('NotInitiated',) %}<br><span class="muted small">drain: {{ h.drain_status }}</span>{% endif %}
-        {% if h.status == 'unreachable' %}<br><span class="muted small">{{ h.node_error }}</span>{% endif %}</td>
+        {% if h.status == 'unreachable' %}<br><span class="muted small">{{ h.node_error }}</span>{% elif h.status == 'no data' %}<br><span class="muted small">{{ h.node_reason }}</span>{% endif %}</td>
     <td style="min-width:150px">{{ load_bar(h.cpu_pct) }}<span class="small">{{ h.cpu_pct|hv_pct }}</span> {{ hv_spark(spark[h.host_id], width=70, height=18, ymax=100, unit='%') }}</td>
     <td style="min-width:150px">{{ load_bar(h.mem_pct) }}<span class="small">{{ h.mem_used_mb|hv_mb }} of {{ h.memory_total_mb|hv_mb }}</span></td>
     <td>{{ h.vms_running }} / {{ h.vms }}</td>
@@ -27,6 +27,15 @@
   <tr><td colspan="7">No hosts yet.</td></tr>
   {% endfor %}
 </table>
+{% set missing = nodes|rejectattr('has_host')|list %}
+{% if missing %}
+<h2>Listed nodes with no host data yet</h2>
+<table>
+  <tr><th>Node</th><th>State</th><th>What the node (or the network) said</th></tr>
+  {% for n in missing %}<tr><td>{{ n.node }}</td><td>{{ node_badge(n) }}</td><td class="small">{{ node_problems(n) }}{% if n.state == 'unpolled' %}<span class="muted">Not polled yet.</span>{% endif %}</td></tr>{% endfor %}
+</table>
+<p class="muted small">A host appears above only after its first successful answer. The <a href="{{ url_for('.collectors_page') }}">Collectors</a> page lists every collector's error.</p>
+{% endif %}
 </div>
 {% include "hyperv_dashboard/_live.html" %}
 {% endblock %}

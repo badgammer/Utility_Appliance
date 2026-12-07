@@ -35,7 +35,7 @@ import time
 from dataclasses import dataclass
 
 from uapp.core import system
-from uapp.plugins.hyperv_dashboard.model import (COLLECTORS, CONNECTIVITY_KINDS, CSV_PATH_RE, ENVELOPE_SCHEMA, check_scan_folder,
+from uapp.plugins.hyperv_dashboard.model import (COLLECTORS, CONNECTIVITY_KINDS, CSV_PATH_RE, ENVELOPE_SCHEMA, check_scan_folder, is_address,
                                                  short_name)
 
 log = logging.getLogger("hyperv-dashboard")
@@ -134,20 +134,11 @@ def parse_envelope(text, collector: str, node: str = "") -> dict:
     if env.get("collector") != collector:
         raise TransportError("protocol", f"Asked {node or 'the node'} for {collector} but got {env.get('collector')!r}.")
     claimed = env.get("node")
-    if node and claimed and not _is_address(node) and short_name(str(claimed)) != short_name(node):
+    if node and claimed and not is_address(node) and short_name(str(claimed)) != short_name(node):
         raise TransportError("protocol", f"Asked {node} but the answer says it came from {claimed}. List every host by its own name, "
                              "not by an alias (such as the cluster name), or its data would be filed under the wrong host.")
     env["bytes"] = len(text)
     return env
-
-
-def _is_address(host: str) -> bool:
-    import ipaddress
-    try:
-        ipaddress.ip_address(host)
-        return True
-    except ValueError:
-        return False
 
 
 # ------------------------------------------------------------------ turning exceptions into kinds
@@ -190,7 +181,8 @@ def classify(exc: Exception, node: str, conn: Conn) -> TransportError:
         return TransportError("timeout", f"{node} did not answer in time.", detail)
     if "certificate verify failed" in low or name in ("SSLError", "SSLCertVerificationError") or "ssl" in name.lower() and "cert" in low:
         return TransportError("network", f"The TLS certificate presented by {node} is not trusted. Add the CA that issued it "
-                              "on the Nodes page, or turn off certificate checking for a lab.", detail)
+                              "on the Nodes page, or turn off certificate checking for a lab. The Nodes page's 'Check certificate' button shows what the host "
+                              "presents and why it is or is not accepted.", detail)
     if name in ("ConnectionError", "ConnectionRefusedError", "NewConnectionError", "MaxRetryError", "gaierror", "OSError") \
             or "max retries exceeded" in low or "name or service not known" in low or "connection refused" in low \
             or "no route to host" in low or "network is unreachable" in low or "failed to establish" in low:
@@ -220,6 +212,21 @@ def _err_text(rec) -> str:
 
 
 # ------------------------------------------------------------------ pypsrp
+def pick_envelope_text(output: list, cmdlet: str, node: str) -> str:
+    """The collector's JSON text out of what the call returned. Normally exactly one string. If something else came back as well (a stray
+    object some cmdlet wrote to the output), the envelope is still taken: the LAST string that looks like one, and the extras are logged.
+    If none looks like one, the error names what DID come back, which is the one thing that makes it diagnosable."""
+    if len(output) == 1:
+        return output[0]
+    texts = [o for o in output if isinstance(o, str)]
+    for candidate in reversed(texts):
+        if candidate.lstrip().startswith('{"schema"'):
+            log.warning("%s on %s returned %d objects; using the JSON envelope and ignoring the rest", cmdlet, node, len(output))
+            return candidate
+    seen = "; ".join(f"{type(o).__name__}: {str(o)[:70]!r}" for o in output[:4])
+    raise TransportError("protocol", f"{cmdlet} on {node} returned {len(output)} objects and none of them is the collector's JSON ({seen}).")
+
+
 class PsrpLib:
     """The parts of pypsrp this module uses. Imported on first use; tests pass a stand-in with the same attributes."""
 
@@ -304,9 +311,7 @@ class _Session:
                 why += ". The node module is older than this plugin: run Install-HvDashNode.ps1 from the current node kit"
             raise TransportError("collector", f"{cmdlet} on {self.node} failed: {why}", " | ".join(errors)[:600])
         self.used = True
-        if len(output) != 1:
-            raise TransportError("protocol", f"{cmdlet} on {self.node} returned {len(output)} objects instead of one JSON string.")
-        return output[0]
+        return pick_envelope_text(output, cmdlet, self.node)
 
 
 class PsrpTransport:

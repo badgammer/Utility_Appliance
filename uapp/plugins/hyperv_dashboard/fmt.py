@@ -52,3 +52,7 @@ def ms(v) -> str:
     if v is None:
         return "-"
     return f"{v:.0f} ms" if v < 10000 else f"{v / 1000.0:.1f} s"
+
+
+def day(ts) -> str:
+    return "-" if not ts else time.strftime("%Y-%m-%d", time.gmtime(ts))

@@ -493,10 +493,10 @@ def apply(conn, metrics: Metrics, env: dict, node: str, now: int, *, cluster_id:
 # ------------------------------------------------------------------ bookkeeping: node status, collector timing
 def record_success(conn, node: str, collector: str, target: str, now: int, ms: int, node_ms, nbytes, host_id: str = None,
                    lane: str = "fast") -> None:
-    conn.execute("INSERT INTO node_status (node, host_id, reachable, checked, last_attempt, last_ok, fail_count, last_error, error_kind) "
-                 "VALUES (?, ?, 1, 1, ?, ?, 0, NULL, NULL) ON CONFLICT(node) DO UPDATE SET host_id=COALESCE(excluded.host_id, host_id), "
-                 "reachable=1, checked=1, last_attempt=excluded.last_attempt, last_ok=excluded.last_ok, fail_count=0, "
-                 "last_error=NULL, error_kind=NULL", (node, host_id, now, now))
+    conn.execute("INSERT INTO node_status (node, host_id, reachable, checked, last_attempt, last_ok, last_contact, fail_count, last_error, error_kind) "
+                 "VALUES (?, ?, 1, 1, ?, ?, ?, 0, NULL, NULL) ON CONFLICT(node) DO UPDATE SET host_id=COALESCE(excluded.host_id, host_id), "
+                 "reachable=1, checked=1, last_attempt=excluded.last_attempt, last_ok=excluded.last_ok, last_contact=excluded.last_contact, fail_count=0, "
+                 "last_error=NULL, error_kind=NULL", (node, host_id, now, now, now))
     prev = conn.execute("SELECT avg_ms, max_ms FROM collector_stat WHERE node=? AND collector=? AND target=?", (node, collector, target)).fetchone()
     avg = ms if not prev or prev["avg_ms"] is None else 0.8 * prev["avg_ms"] + 0.2 * ms
     mx = ms if not prev or prev["max_ms"] is None else max(ms, int(prev["max_ms"] * 0.95))      # decays, so one slow sign-in is forgotten
@@ -517,9 +517,12 @@ def record_failure(conn, node: str, collector: str, target: str, now: int, ms: i
                      "VALUES (?, 0, 1, ?, 1, ?, ?) ON CONFLICT(node) DO UPDATE SET reachable=0, checked=1, last_attempt=excluded.last_attempt, "
                      "fail_count=fail_count+1, last_error=excluded.last_error, error_kind=excluded.error_kind",
                      (node, now, message[:500], kind))
-    else:                                                # the call got through, so the node itself is reachable
-        conn.execute("INSERT INTO node_status (node, reachable, checked, last_attempt, last_ok, fail_count) VALUES (?, 1, 1, ?, ?, 0) "
-                     "ON CONFLICT(node) DO UPDATE SET reachable=1, checked=1, last_attempt=excluded.last_attempt, last_ok=excluded.last_ok, "
+    else:
+        # The call got through, so the node itself IS reachable: it answered, with an error. That is NOT the same as data arriving, so
+        # last_ok (the last success) is left alone: refreshing it here made a node whose every collector fails look healthy, and let the
+        # sweep delete its VMs. The collector's own error is kept in collector_stat, which is where the pages read it from.
+        conn.execute("INSERT INTO node_status (node, reachable, checked, last_attempt, last_contact, fail_count) VALUES (?, 1, 1, ?, ?, 0) "
+                     "ON CONFLICT(node) DO UPDATE SET reachable=1, checked=1, last_attempt=excluded.last_attempt, last_contact=excluded.last_contact, "
                      "fail_count=0, last_error=NULL, error_kind=NULL", (node, now, now))
     conn.execute("INSERT INTO collector_stat (node, collector, target, last_start, last_ms, ok_count, fail_count, fail_streak, last_error, error_kind) "
                  "VALUES (?, ?, ?, ?, ?, 0, 1, 1, ?, ?) ON CONFLICT(node, collector, target) DO UPDATE SET last_start=excluded.last_start, "
@@ -534,8 +537,11 @@ def sweep(conn, now: int, grace: int = VM_GRACE_SECONDS) -> int:
     """Mark VMs removed. A VM its host (which is being polled and answering) stopped reporting `grace` seconds ago has been
     deleted or moved to a host we do not poll; one whose host is unreachable is left alone (we do not know). A VM on a host
     that is no longer in the node list is dropped after a day. Returns how many were marked."""
+    # Only if the host's VM LIST was read recently (its vm_state call succeeded): a host that answers but whose vm_state fails tells us nothing
+    # about its VMs, and must not be taken as "it has none".
     n = conn.execute("UPDATE vm SET removed_at=? WHERE removed_at IS NULL AND last_seen < ? AND host_id IN "
-                     "(SELECT host_id FROM node_status WHERE reachable=1 AND host_id IS NOT NULL AND last_ok >= ?)",
+                     "(SELECT ns.host_id FROM node_status ns JOIN collector_stat cs ON cs.node = ns.node AND cs.collector = 'vm_state' "
+                     "WHERE ns.reachable=1 AND ns.host_id IS NOT NULL AND cs.last_ok >= ?)",
                      (now, now - grace, now - grace)).rowcount
     n += conn.execute("UPDATE vm SET removed_at=? WHERE removed_at IS NULL AND last_seen < ? AND "
                       "(host_id IS NULL OR host_id NOT IN (SELECT host_id FROM node_status WHERE host_id IS NOT NULL))",

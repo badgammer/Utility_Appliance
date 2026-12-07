@@ -58,13 +58,14 @@ def _health_severity(health) -> str:
 
 # ------------------------------------------------------------------ the rules
 def rule_node_unreachable(conn, now, cfg):
-    for r in conn.execute("SELECT ns.node, ns.host_id, ns.last_ok, ns.fail_count, ns.last_error, ns.error_kind, h.name AS host_name, h.cluster_id "
+    for r in conn.execute("SELECT ns.node, ns.host_id, ns.last_ok, ns.last_contact, ns.fail_count, ns.last_error, ns.error_kind, h.name AS host_name, h.cluster_id "
                           "FROM node_status ns LEFT JOIN host h ON h.host_id = ns.host_id WHERE ns.reachable=0 AND ns.checked=1"):
-        down = (now - r["last_ok"] >= cfg["node_down_seconds"]) if r["last_ok"] else r["fail_count"] >= 3
+        last = max(r["last_ok"] or 0, r["last_contact"] or 0) or None                 # the node replying, even with an error, counts as answering
+        down = (now - last >= cfg["node_down_seconds"]) if last else r["fail_count"] >= 3
         if not down:
             continue
         name = r["host_name"] or r["node"]
-        since = f" (last answered {fmt.ago(r['last_ok'], now)})" if r["last_ok"] else ""
+        since = f" (last answered {fmt.ago(last, now)})" if last else ""
         yield Cond("node_unreachable", "node_unreachable", "host", r["host_id"] or r["node"], "critical", name,
                    f"{name} is not answering{since}: {r['last_error'] or 'no details'}", r["cluster_id"],
                    details={"node": r["node"], "kind": r["error_kind"]})

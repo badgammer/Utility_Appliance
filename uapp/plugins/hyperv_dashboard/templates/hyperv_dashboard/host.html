@@ -5,7 +5,9 @@
 <h1>{{ h.name }} {{ badge(h.status, h.css) }}</h1>
 {% set active_tab = "hosts" %}{% include "hyperv_dashboard/_subnav.html" %}
 <p class="muted"><a href="{{ url_for('.hosts_page') }}">&larr; All hosts</a> &middot; {{ h.cluster_name }}{% if not h.node %} &middot; not in the node list, so only what the cluster reports is shown{% endif %}</p>
-{% if h.status == 'unreachable' %}<div class="flash flash-error">Not answering since {{ h.node_last_ok|hv_ago }}: {{ h.node_error }}</div>{% endif %}
+{% if h.status == 'unreachable' %}<div class="flash flash-error">Not answering since {{ h.node_last_ok|hv_ago }}: {{ h.node_error }}</div>
+{% elif h.status == 'no data' %}<div class="flash flash-error">This host answers, but no data is arriving from it: {{ h.node_reason }} The <a href="{{ url_for('.collectors_page') }}">Collectors</a> page lists every collector's error.</div>
+{% elif h.node_state_code == 'degraded' %}<div class="flash flash-error">Some collectors are failing for this host: {{ h.node_reason }}</div>{% endif %}
 {% for a in alerts %}<div class="flash flash-error">{{ sev(a.severity) }} {{ a.message }}</div>{% endfor %}
 
 <div class="hv-grid-2">

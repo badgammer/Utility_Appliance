@@ -93,7 +93,7 @@ def test_cluster_node_states(world):
 
 def test_an_unreachable_node_is_one_alert_not_three(world):
     world.conn.execute("UPDATE host SET node_state='Down' WHERE host_id='hv02'")
-    world.conn.execute("UPDATE node_status SET reachable=0, last_ok=?, fail_count=5, last_error='did not answer in time', error_kind='timeout' WHERE node='HV02'", (NOW - 300,))
+    world.conn.execute("UPDATE node_status SET reachable=0, last_ok=?, last_contact=?, fail_count=5, last_error='did not answer in time', error_kind='timeout' WHERE node='HV02'", (NOW - 300, NOW - 300))
     world.conn.execute("UPDATE collector_stat SET fail_streak=9, last_ok=?, last_start=?, last_error='timed out' WHERE node='HV02'", (NOW - 300, NOW - 10))
     cs = conds(world)
     assert [c.rule for c in cs if c.rule in ("node_unreachable", "cluster_node", "collector_failing")] == ["node_unreachable"]
@@ -102,11 +102,11 @@ def test_an_unreachable_node_is_one_alert_not_three(world):
 
 
 def test_a_node_is_unreachable_only_after_the_configured_silence(world):
-    world.conn.execute("UPDATE node_status SET reachable=0, last_ok=?, fail_count=2 WHERE node='HV02'", (NOW - 30,))
+    world.conn.execute("UPDATE node_status SET reachable=0, last_ok=?, last_contact=?, fail_count=2 WHERE node='HV02'", (NOW - 30, NOW - 30))
     assert "node_unreachable" not in rules(conds(world))
-    world.conn.execute("UPDATE node_status SET last_ok=? WHERE node='HV02'", (NOW - 120,))
+    world.conn.execute("UPDATE node_status SET last_ok=?, last_contact=? WHERE node='HV02'", (NOW - 120, NOW - 120))
     assert "node_unreachable" in rules(conds(world))
-    world.conn.execute("UPDATE node_status SET reachable=0, last_ok=NULL, fail_count=2 WHERE node='HV02'")          # never answered: needs 3 failures
+    world.conn.execute("UPDATE node_status SET reachable=0, last_ok=NULL, last_contact=NULL, fail_count=2 WHERE node='HV02'")          # never answered: needs 3 failures
     assert "node_unreachable" not in rules(conds(world))
     world.conn.execute("UPDATE node_status SET fail_count=3 WHERE node='HV02'")
     assert "node_unreachable" in rules(conds(world))

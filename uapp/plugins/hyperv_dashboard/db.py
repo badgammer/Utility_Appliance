@@ -18,7 +18,7 @@ import time
 
 from uapp.core import system
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 SCHEMA_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "schema.sql")
 
 
@@ -78,13 +78,15 @@ def connect(ctx) -> sqlite3.Connection:
 def _migrate(conn) -> None:
     """Bring a database made by an older version up to date. CREATE TABLE IF NOT EXISTS does not add a column to a table that
     already exists, so every column added after version 1 is added here. Idempotent."""
-    cols = {r["name"] for r in conn.execute("PRAGMA table_info(csv)")}
-    if "is_system" not in cols:
+    for table, column, ddl in (("csv", "is_system", "INTEGER NOT NULL DEFAULT 0"), ("node_status", "last_contact", "INTEGER")):
+        if column in {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}:
+            continue
         try:
-            conn.execute("ALTER TABLE csv ADD COLUMN is_system INTEGER NOT NULL DEFAULT 0")
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
         except sqlite3.OperationalError as exc:
-            if "duplicate column" not in str(exc).lower():
+            if "duplicate column" not in str(exc).lower():          # another process added it a moment ago
                 raise
+    conn.execute("UPDATE node_status SET last_contact = last_ok WHERE last_contact IS NULL AND last_ok IS NOT NULL")
 
 
 def now() -> int:

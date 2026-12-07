@@ -24,7 +24,7 @@ from dataclasses import dataclass
 
 from uapp.plugins.hyperv_dashboard import alerts, config, history, ingest, localscan, queries
 from uapp.plugins.hyperv_dashboard import db as hvdb
-from uapp.plugins.hyperv_dashboard.model import COLLECTORS, short_name
+from uapp.plugins.hyperv_dashboard.model import COLLECTORS, is_address, short_name
 from uapp.plugins.hyperv_dashboard.scheduler import Scheduler, Task, Topology
 from uapp.plugins.hyperv_dashboard.transport import TransportError
 
@@ -192,11 +192,15 @@ class Runtime:
                 reach[r["node"]] = bool(r["reachable"]) if r["checked"] else True
                 host_of[r["node"]] = r["host_id"]
         for n in nodes:
-            hid = host_of.get(n) or short_name(n)
+            hid = host_of.get(n) or (None if is_address(n) else short_name(n))
             r = self.conn.execute("SELECT h.cluster_id FROM host h JOIN cluster c ON c.cluster_id=h.cluster_id WHERE h.host_id=? AND c.is_clustered=1", (hid,)).fetchone()
             if r:
                 cluster_of[n] = r["cluster_id"]
-        by_short = {short_name(n): n for n in nodes}
+        # A volume's owner is a host_id (the name the node reported for itself). Which LISTED node is that? Mostly the one whose own report said
+        # so (node_status.host_id); a name-based guess is only for a node not heard from yet. (Cutting a listed ADDRESS at its first dot gave
+        # '172' for 172.18.0.19, so a host listed by address never matched its volumes and was never scanned.)
+        by_short = {short_name(n): n for n in nodes if not is_address(n)}
+        by_short.update({hid: n for n, hid in host_of.items() if hid})
         csvs, scans = [], []
         for r in self.conn.execute("SELECT csv_id, path, owner_host_id FROM csv WHERE path IS NOT NULL AND IFNULL(backing_type, '') <> 'local' ORDER BY csv_id"):
             csvs.append((r["csv_id"], r["path"], by_short.get(r["owner_host_id"])))

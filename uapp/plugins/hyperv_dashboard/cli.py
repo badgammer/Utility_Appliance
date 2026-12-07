@@ -63,10 +63,9 @@ def status(ctx, argv: list) -> int:
     print(f"Data: {t['hosts']} host(s), {t['vms']} VM(s) ({t['vms_running']} running), {t['csvs']} volume(s); alerts: "
           f"{t['alerts']['critical']} critical, {t['alerts']['warning']} warning, {t['alerts']['info']} info")
     if nodes:
-        print(f"\n{'NODE':<28} {'STATE':<12} {'LAST OK':<12} DETAIL")
+        print(f"\n{'NODE':<28} {'STATE':<36} {'LAST DATA':<12} WHAT IS WRONG")
         for n in nodes:
-            state = "not polled" if not n["checked"] else "answering" if n["reachable"] else "UNREACHABLE"
-            print(f"{n['node'][:28]:<28} {state:<12} {fmt.ago(n['last_ok']):<12} {(n['last_error'] or '')[:90]}")
+            print(f"{n['node'][:28]:<28} {n['label'].upper() if n['attention'] else n['label']:<36} {fmt.ago(n['last_ok']):<12} {n['reason'][:110]}")
     if stats:
         print(f"\n{'NODE':<20} {'COLLECTOR':<16} {'LAST':>8} {'AVG':>8} {'NODE-SIDE':>10} {'OK':>6} {'FAIL':>5}  TARGET / ERROR")
         for s in stats:

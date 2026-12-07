@@ -3,7 +3,7 @@ Read-side SQL for the pages, the console commands and the alert rules. Nothing h
 
 Every function takes an open connection and returns plain dicts, so the templates and the tests see the same thing.
 """
-from uapp.plugins.hyperv_dashboard.model import csv_label
+from uapp.plugins.hyperv_dashboard.model import csv_label, is_address, short_name
 
 PER_PAGE = 100
 VM_SORTS = {"name": "lower(v.name)", "host": "lower(h.name), lower(v.name)", "state": "v.state, lower(v.name)",
@@ -76,11 +76,39 @@ _HOSTS_SQL = ("SELECT h.*, c.name AS cluster_name, c.is_clustered, ns.node AS no
               "FROM host h JOIN cluster c ON c.cluster_id=h.cluster_id LEFT JOIN node_status ns ON ns.host_id=h.host_id")
 
 
+def _node_states_by_host(conn) -> dict:
+    """host_id -> (state, reason) for hosts we poll. A host row can exist because the CLUSTER reported it, while the node itself sends nothing: the
+    row then says 'up' (what the cluster thinks) with no numbers, which is exactly the misleading picture this corrects."""
+    stats = {}
+    for s in conn.execute("SELECT node, collector, target, ok_count, fail_count, fail_streak, last_error, error_kind FROM collector_stat"):
+        stats.setdefault(s["node"], []).append(dict(s))
+    out = {}
+    for row in conn.execute("SELECT * FROM node_status"):
+        row = dict(row)
+        state, problems = node_state(row, stats.get(row["node"], []))
+        row["state"], row["problems"] = state, problems
+        info = (state, node_reason(row))
+        if row["host_id"]:
+            out[row["host_id"]] = info
+        if not is_address(row["node"]):
+            out.setdefault(short_name(row["node"]), info)          # a node that never delivered has no host_id yet: match by its name
+    return out
+
+
+def _apply_node_state(r: dict, by_host: dict) -> None:
+    state, reason = by_host.get(r["host_id"], (None, ""))
+    r["node_state_code"], r["node_reason"] = state, reason
+    if state == "no_data":
+        r["status"], r["css"] = "no data", "err"
+
+
 def hosts(conn, cluster_id: str = None) -> list:
     sql = _HOSTS_SQL + (" WHERE h.cluster_id=?" if cluster_id else "") + " ORDER BY lower(c.name), lower(h.name)"
     out = _rows(conn.execute(sql, (cluster_id,) if cluster_id else ()))
+    by_host = _node_states_by_host(conn)
     for r in out:
         r["status"], r["css"] = host_status(r)
+        _apply_node_state(r, by_host)
         r["mem_pct"] = (100.0 * r["mem_used_mb"] / r["memory_total_mb"]) if r.get("mem_used_mb") is not None and r.get("memory_total_mb") else None
     return out
 
@@ -91,6 +119,7 @@ def host(conn, host_id: str):
         return None
     r = dict(r)
     r["status"], r["css"] = host_status(r)
+    _apply_node_state(r, _node_states_by_host(conn))
     r["mem_pct"] = (100.0 * r["mem_used_mb"] / r["memory_total_mb"]) if r.get("mem_used_mb") is not None and r.get("memory_total_mb") else None
     return r
 
@@ -262,12 +291,70 @@ def alert_counts(conn) -> dict:
 
 
 # ------------------------------------------------------------------ nodes and collectors
+NODE_STATES = {          # state -> (label, css, needs attention)
+    "unpolled": ("not polled yet", "", False),
+    "checking": ("connected, waiting for the first data", "", False),
+    "ok": ("answering", "ok", False),
+    "degraded": ("answering, some collectors failing", "warn", True),
+    "no_data": ("answering, but no data is arriving", "err", True),
+    "unreachable": ("unreachable", "err", True),
+}
+
+
+def node_state(row: dict, stats: list) -> tuple:
+    """(state, problems) for one node. 'Answering' is only said when DATA has arrived: a node that replies to every call with an error is
+    reachable but is not delivering anything, and calling that 'answering' hid exactly the problem the operator needed to see."""
+    problems = []
+    for s in stats:
+        if s["fail_streak"] >= 1 and (s["fail_streak"] >= 2 or not s["ok_count"]):
+            problems.append({"collector": s["collector"], "target": s["target"], "error": s["last_error"] or "", "kind": s["error_kind"] or "",
+                             "streak": s["fail_streak"]})
+    problems.sort(key=lambda p: (p["collector"] != "host_state", p["collector"], p["target"]))
+    host = next((s for s in stats if s["collector"] == "host_state"), None)
+    if not row.get("checked"):
+        return "unpolled", problems
+    if not row.get("reachable"):
+        return "unreachable", problems
+    if host and not host["ok_count"] and host["fail_count"]:
+        return "no_data", problems
+    if problems:
+        return "degraded", problems
+    if not host or not host["ok_count"]:
+        return "checking", problems
+    return "ok", problems
+
+
+def node_reason(row: dict) -> str:
+    """One plain line saying what is wrong with a node, or ''."""
+    if row["state"] == "unreachable":
+        return row.get("last_error") or "no details"
+    if row["state"] in ("no_data", "degraded") and row["problems"]:
+        p = row["problems"][0]
+        more = f" (and {len(row['problems']) - 1} more)" if len(row["problems"]) > 1 else ""
+        return f"{p['collector']}: {p['error'] or 'failed'}{more}"
+    return ""
+
+
 def nodes(conn, listed: list) -> list:
-    """The node list joined with what has been learned about each (a node never polled has a row of Nones)."""
+    """The node list joined with what has been learned about each (a node never polled has a row of Nones), with its real `state`
+    (see NODE_STATES), the collectors that are failing (`problems`), whether any host data exists for it (`has_host`), and a one-line `reason`."""
     have = {r["node"]: dict(r) for r in conn.execute("SELECT ns.*, h.name AS host_name, c.name AS cluster_name FROM node_status ns "
                                                    "LEFT JOIN host h ON h.host_id=ns.host_id LEFT JOIN cluster c ON c.cluster_id=h.cluster_id")}
-    return [have.get(n) or {"node": n, "host_id": None, "reachable": 0, "checked": 0, "last_ok": None, "last_attempt": None, "fail_count": 0,
-                            "last_error": None, "error_kind": None, "host_name": None, "cluster_name": None} for n in listed]
+    stats = {}
+    for s in conn.execute("SELECT node, collector, target, ok_count, fail_count, fail_streak, last_error, error_kind FROM collector_stat"):
+        stats.setdefault(s["node"], []).append(dict(s))
+    host_ids = {r["host_id"] for r in conn.execute("SELECT host_id FROM host")}
+    out = []
+    for n in listed:
+        row = have.get(n) or {"node": n, "host_id": None, "reachable": 0, "checked": 0, "last_ok": None, "last_contact": None, "last_attempt": None,
+                              "fail_count": 0, "last_error": None, "error_kind": None, "host_name": None, "cluster_name": None}
+        row["state"], row["problems"] = node_state(row, stats.get(n, []))
+        row["label"], row["css"], row["attention"] = NODE_STATES[row["state"]]
+        row["has_host"] = bool(row.get("host_id") and row["host_id"] in host_ids)
+        row["reason"] = node_reason(row)
+        row["last_heard"] = row.get("last_contact") or row.get("last_ok")
+        out.append(row)
+    return out
 
 
 def collector_stats(conn) -> list:

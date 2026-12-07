@@ -10,6 +10,7 @@ cluster state); the "slow" lane carries the ones that can take a long time (a VH
 file on a volume). They are separate sessions on purpose: one runspace runs one command at a time, so a five-minute
 VHD scan on the same session would freeze the live numbers for five minutes.
 """
+import ipaddress
 import re
 from dataclasses import dataclass
 
@@ -82,9 +83,20 @@ CONNECTIVITY_KINDS = ("auth", "access", "network", "timeout", "endpoint")
 NODE_STATES_OK = ("Up",)
 
 
+def is_address(host: str) -> bool:
+    """Is this an IPv4 or IPv6 address (not a name)?"""
+    try:
+        ipaddress.ip_address((host or "").strip().strip("[]"))
+        return True
+    except ValueError:
+        return False
+
+
 def short_name(host: str) -> str:
-    """'HV01.corp.example.com' -> 'hv01'. Host identity everywhere is the lower-case short name."""
-    return (host or "").strip().split(".")[0].lower()
+    """'HV01.corp.example.com' -> 'hv01'. Host identity everywhere is the lower-case short name. An ADDRESS has no short name (cutting
+    '172.18.0.19' at the first dot would give '172'), so it is returned whole."""
+    h = (host or "").strip().lower()
+    return h if is_address(h) else h.split(".")[0]
 
 
 def standalone_cluster_id(host: str) -> str:

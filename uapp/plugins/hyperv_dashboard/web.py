@@ -9,7 +9,7 @@ from flask import Blueprint, Response, abort, flash, redirect, render_template, 
 
 from uapp.core import plugin_manager, system
 from uapp.core.web.security import check_csrf, current_user, login_required
-from uapp.plugins.hyperv_dashboard import alerts, charts, config, fmt, history, installer, localscan, queries, transport
+from uapp.plugins.hyperv_dashboard import alerts, certs, charts, config, fmt, history, installer, localscan, queries, transport
 from uapp.plugins.hyperv_dashboard import db as hvdb
 from uapp.plugins.hyperv_dashboard.model import COLLECTORS
 
@@ -18,7 +18,7 @@ bp = Blueprint("hyperv_dashboard", __name__, template_folder="templates")
 RANGES = {"6h": 6, "24h": 24, "7d": 168, "30d": 720}
 
 for _name, _fn in (("hv_bytes", fmt.bytes_), ("hv_mb", fmt.mb), ("hv_pct", fmt.pct), ("hv_dur", fmt.duration), ("hv_ago", fmt.ago),
-                   ("hv_when", fmt.when), ("hv_ms", fmt.ms)):
+                   ("hv_when", fmt.when), ("hv_ms", fmt.ms), ("hv_day", fmt.day)):
     bp.add_app_template_filter(_fn, _name)
 
 
@@ -109,7 +109,8 @@ def hosts_page():
     with _db() as conn:
         rows = queries.hosts(conn, cluster or None)
         spark = {h["host_id"]: history.points(conn, "host", h["host_id"], "cpu_pct", 6, int(time.time()), 60) for h in rows}
-        return render_template("hyperv_dashboard/hosts.html", hosts=rows, spark=spark, cluster=cluster, clusters=queries.clusters(conn))
+        return render_template("hyperv_dashboard/hosts.html", hosts=rows, spark=spark, cluster=cluster, clusters=queries.clusters(conn),
+                               nodes=queries.nodes(conn, config.load(_ctx())["nodes"]))
 
 
 @bp.route("/hosts/<host_id>")
@@ -254,7 +255,8 @@ def nodes_page():
         singles = [(h["name"], localscan.suggest(conn, h["host_id"])) for h in queries.hosts(conn) if not h["is_clustered"]]
         return render_template("hyperv_dashboard/nodes.html", cfg=shown, limits=config.LIMITS, auths=config.AUTHS, has_password=bool(cfg["password"]),
                                nodes=queries.nodes(conn, cfg["nodes"]), unlisted=queries.unlisted_hosts(conn), problem=config.ready(cfg),
-                               single_hosts=[(n, f) for n, f in singles], max_folders=config.MAX_SCAN_FOLDERS, appliance_ip=appliance_address())
+                               single_hosts=[(n, f) for n, f in singles], max_folders=config.MAX_SCAN_FOLDERS, appliance_ip=appliance_address(),
+                               ca_certs=[certs.describe(d) for d in certs.pem_to_ders(cfg['ca_pem'])])
 
 
 @bp.route("/nodes/test", methods=["POST"])
@@ -277,6 +279,66 @@ def node_test():
             flash(r["message"], "success")
         else:
             flash(f"{node}: {r['message']}" + (f" ({r['detail']})" if r.get("detail") else ""), "error")
+    return redirect(url_for(".nodes_page"))
+
+
+def _cert_node():
+    """(node, cfg, None) for a valid certificate request, else (None, cfg, flash message). The node must be one that is in the SAVED list: this
+    page makes the appliance open a connection, so it is never pointed at an address typed into the request."""
+    cfg = config.load(_ctx())
+    node = (request.form.get("node") or "").strip()
+    if node not in cfg["nodes"]:
+        return None, cfg, "That node is not in the saved list. Save the list first."
+    if not cfg["ssl"]:
+        return None, cfg, "HTTPS is switched off for the connection, so there is no certificate to check. Tick 'Use HTTPS' and save first."
+    return node, cfg, None
+
+
+@bp.route("/nodes/cert", methods=["POST"])
+@login_required
+def node_cert():
+    """What certificate does this host present, and why does the appliance accept or refuse it?"""
+    check_csrf()
+    node, cfg, problem = _cert_node()
+    if problem:
+        flash(problem, "error")
+        return redirect(url_for(".nodes_page"))
+    rep = certs.inspect(node, cfg["port"], cfg["ca_pem"])
+    return render_template("hyperv_dashboard/cert.html", rep=rep, node=node, verify_on=cfg["verify_tls"])
+
+
+@bp.route("/nodes/cert/trust", methods=["POST"])
+@login_required
+def node_cert_trust():
+    """Save the certificate the host presents as trusted. It is fetched AGAIN here and refused if it is not the one the operator was shown
+    (same fingerprint), is not self-signed, does not cover the host's name or address, or is outside its dates."""
+    check_csrf()
+    node, cfg, problem = _cert_node()
+    if problem:
+        flash(problem, "error")
+        return redirect(url_for(".nodes_page"))
+    shown = (request.form.get("fingerprint") or "").strip().upper()
+    if request.form.get("confirm") != "1":
+        flash("Tick the box to confirm the fingerprint matches the one on the host.", "error")
+        return redirect(url_for(".nodes_page"))
+    rep = certs.inspect(node, cfg["port"], cfg["ca_pem"])
+    if not rep["connected"]:
+        flash(rep["error"], "error")
+    elif rep["fingerprint"] != shown:
+        flash("The certificate the host presents is not the one you were shown (its fingerprint changed). Nothing was saved. Check it again.", "error")
+    elif not rep["can_trust"]:
+        flash("That certificate cannot be trusted this way: " + (rep["findings"][0] if rep["findings"] else "it does not qualify."), "error")
+    else:
+        try:
+            cfg["ca_pem"] = certs.append_pem(cfg["ca_pem"], rep["pem"])
+            config.save(_ctx(), cfg)
+        except certs.CertError as exc:
+            flash(str(exc), "error")
+            return redirect(url_for(".nodes_page"))
+        with _db() as conn:
+            hvdb.audit(conn, current_user() or "", "certificate.trust", f"{node} {rep['fingerprint']}", True, request.remote_addr or "")
+        flash(f"Trusted. The appliance will now accept the certificate of {node} (SHA-256 {rep['fingerprint'][:23]}...)."
+              + ("" if cfg["verify_tls"] else " Certificate checking is still off: tick \"Check the node's TLS certificate\" and save to use it."), "success")
     return redirect(url_for(".nodes_page"))
 
 
