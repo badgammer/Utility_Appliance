@@ -172,8 +172,10 @@ def test_allowed_networks_changed_while_it_runs_apply_without_a_restart(rig):
         try:
             with d.client() as c:
                 c.sendmail("scan@contoso.com", ["bob@example.org"], raw())
-        except smtplib.SMTPSenderRefused as exc:
-            return exc.smtp_code == 554
+        except (smtplib.SMTPSenderRefused, smtplib.SMTPRecipientsRefused, smtplib.SMTPDataError) as exc:
+            # The new list can land between MAIL FROM and DATA of one conversation, so the refusal can come at any of those steps.
+            code = getattr(exc, "smtp_code", None) or (list(exc.recipients.values())[0][0] if getattr(exc, "recipients", None) else None)
+            return code == 554
         return False
     until(refused, timeout=10, what="the new network list taking effect")
     # The setting is live the moment the daemon swaps it in; the log line is written a moment later, so wait for it.

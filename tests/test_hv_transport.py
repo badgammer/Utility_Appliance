@@ -101,7 +101,7 @@ def ok(collector="host_state", node="HV01", **kw):
 def test_only_collectors_with_valid_arguments_can_be_called():
     assert tp.validate_args("host_state", None) == {}
     assert tp.validate_args("vhd_scan", {"CsvPath": [hvfix.VOL1]}) == {"CsvPath": [hvfix.VOL1]}
-    assert tp.validate_args("vhd_scan", {"CsvPath": ["D:\\"]}) == {"CsvPath": ["D:\\"]}
+    assert tp.validate_args("vhd_scan", {"Folder": ["D:\\VMs", "E:\\"]}) == {"Folder": ["D:\\VMs", "E:\\"]}
     for collector, args in [("Get-Process", None), ("vhd_scan", None), ("vhd_scan", {"CsvPath": []}), ("vhd_scan", {"CsvPath": ["C:\\Windows"]}),
                             ("vhd_scan", {"CsvPath": ["C:\\ClusterStorage\\.."]}), ("vhd_scan", {"CsvPath": ["C:\\ClusterStorage\\a\\..\\..\\b"]}),
                             ("vhd_scan", {"CsvPath": [5]}), ("host_state", {"Name": "x"}), ("vhd_scan", {"CsvPath": [hvfix.VOL1], "Extra": 1})]:

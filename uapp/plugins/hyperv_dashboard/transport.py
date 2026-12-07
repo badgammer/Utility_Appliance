@@ -34,7 +34,7 @@ import time
 from dataclasses import dataclass
 
 from uapp.core import system
-from uapp.plugins.hyperv_dashboard.model import (COLLECTORS, CONNECTIVITY_KINDS, CSV_PATH_RE, ENVELOPE_SCHEMA,
+from uapp.plugins.hyperv_dashboard.model import (COLLECTORS, CONNECTIVITY_KINDS, CSV_PATH_RE, ENVELOPE_SCHEMA, check_scan_folder,
                                                  short_name)
 
 log = logging.getLogger("hyperv-dashboard")
@@ -83,13 +83,24 @@ def validate_args(collector: str, args) -> dict:
     args = dict(args or {})
     clean = {}
     if collector == "vhd_scan":
-        paths = args.pop("CsvPath", None)
-        if not paths or not isinstance(paths, (list, tuple)):
-            raise ValueError("vhd_scan needs CsvPath (a list of volume paths).")
-        for p in paths:
-            if not isinstance(p, str) or not CSV_PATH_RE.match(p) or ".." in p:
-                raise ValueError(f"'{str(p)[:80]}' is not a volume root (C:\\ClusterStorage\\<volume>).")
-        clean["CsvPath"] = list(paths)
+        csv_paths, folders = args.pop("CsvPath", None), args.pop("Folder", None)
+        if bool(csv_paths) == bool(folders):
+            raise ValueError("vhd_scan needs exactly one of CsvPath (cluster volumes) or Folder (a standalone host's VM folders).")
+        if csv_paths:
+            if not isinstance(csv_paths, (list, tuple)):
+                raise ValueError("CsvPath must be a list of volume paths.")
+            for p in csv_paths:
+                if not isinstance(p, str) or not CSV_PATH_RE.match(p) or ".." in p:
+                    raise ValueError(f"'{str(p)[:80]}' is not a volume root (C:\\ClusterStorage\\<volume>).")
+            clean["CsvPath"] = list(csv_paths)
+        else:
+            if not isinstance(folders, (list, tuple)):
+                raise ValueError("Folder must be a list of folder paths.")
+            for p in folders:
+                why = check_scan_folder(p)
+                if why:
+                    raise ValueError(f"'{str(p)[:80]}' {why}.")
+            clean["Folder"] = list(folders)
     if args:
         raise ValueError(f"{collector} takes no such parameter(s): {', '.join(sorted(args))}")
     return clean
@@ -349,8 +360,9 @@ class FixtureTransport:
             raise TransportError("endpoint", f"No fixture for {collector} on {node}.") from None
         env = parse_envelope(text, collector, node)
         if collector == "vhd_scan":
-            want = {p.lower() for p in (args or {}).get("CsvPath", [])}
-            env["data"] = [r for r in env["data"] if str(r.get("csv_path", "")).lower() in want]
+            asked = (args or {}).get("CsvPath") or (args or {}).get("Folder") or []
+            want = {p.lower().rstrip("\\") for p in asked}
+            env["data"] = [r for r in env["data"] if str(r.get("csv_path", "")).lower().rstrip("\\") in want]
         return env
 
     def close(self) -> None:

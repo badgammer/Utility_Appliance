@@ -3,7 +3,7 @@
 {% block content %}
 <h1>Findings</h1>
 {% set active_tab = "findings" %}{% include "hyperv_dashboard/_subnav.html" %}
-<p class="muted">Things that look wrong on disk. They are listed here as soon as they are seen, and raise an alert only if they are still there after {{ hours }} hour(s), because a running backup legitimately creates and removes differencing disks for a while. Nothing here is ever deleted or changed by this appliance: it only tells you where to look.</p>
+<p class="muted">Things that look wrong on disk. On a host that is not in a cluster, only the folders listed on the Nodes page (and the folders its VMs were found in) are searched. They are listed here as soon as they are seen, and raise an alert only if they are still there after {{ hours }} hour(s), because a running backup legitimately creates and removes differencing disks for a while. Nothing here is ever deleted or changed by this appliance: it only tells you where to look.</p>
 
 {% for c in f.clusters if not c.complete %}
 <div class="hv-note"><strong>{{ c.name }}:</strong> findings are withheld because {{ c.why }}. Without every host's VM list, the disks of the VMs it cannot see would all look orphaned.</div>

@@ -1,11 +1,11 @@
 id: hyperv-dashboard
 name: Hyper-V Dashboard
-version: 1.0.0
+version: 1.1.0
 api_version: 1
 description: >
-  A read-only dashboard for Hyper-V hosts, failover clusters and Storage Spaces Direct: host and VM health and load, volume
-  space, storage health, and the disk problems that are easy to miss (orphaned VHD files, checkpoint chains left behind by
-  a failed backup). It polls a locked-down JEA endpoint on each node over WinRM; nothing is installed on the nodes except a
+  A read-only dashboard for Hyper-V hosts, failover clusters, Storage Spaces Direct and single hosts in a workgroup: host and VM
+  health and load, volume space, storage health, and the disk problems that are easy to miss (orphaned VHD files, checkpoint
+  chains left behind by a failed backup). It polls a locked-down JEA endpoint on each node over WinRM; nothing is installed on the nodes except a
   small PowerShell module, and the appliance never changes anything on them.
 
 requires:

@@ -95,8 +95,9 @@ def rule_vms(conn, now, cfg):
 
 
 def rule_csvs(conn, now, cfg):
-    for c in conn.execute("SELECT csv_id, cluster_id, name, path, state, io_mode, redirected_reason, maintenance_mode, size_bytes, free_bytes FROM csv"):
-        label = queries.csv_name(c)
+    for c in conn.execute("SELECT x.csv_id, x.cluster_id, x.name, x.path, x.state, x.io_mode, x.redirected_reason, x.maintenance_mode, x.size_bytes, "
+                          "x.free_bytes, x.backing_type, h.name AS owner_name FROM csv x LEFT JOIN host h ON h.host_id=x.owner_host_id"):
+        label = queries.csv_name(dict(c))
         if c["size_bytes"] and c["free_bytes"] is not None:
             free = 100.0 * c["free_bytes"] / c["size_bytes"]
             if free < cfg["csv_warn_pct"]:
@@ -156,11 +157,12 @@ def rule_findings(conn, now, cfg):
                        "leftover of a failed or incomplete checkpoint merge (a backup that did not clean up).", h["cluster_id"], for_s=for_s)
     for rule, view, what in (("orphan_vhd", "v_orphan_vhd", "disk file(s) not attached to any VM"),
                              ("orphan_cbt", "v_orphan_cbt", "change-tracking file(s) whose disk is gone")):
-        for r in conn.execute(f"SELECT o.csv_id, c.cluster_id, c.name, c.path, COUNT(*) AS n, COALESCE(SUM(o.file_size_bytes), 0) AS bytes "
-                              f"FROM {view} o JOIN csv c ON c.csv_id=o.csv_id GROUP BY o.csv_id"):
+        for r in conn.execute(f"SELECT o.csv_id, c.cluster_id, c.name, c.path, c.backing_type, h.name AS owner_name, COUNT(*) AS n, "
+                              f"COALESCE(SUM(o.file_size_bytes), 0) AS bytes FROM {view} o JOIN csv c ON c.csv_id=o.csv_id "
+                              "LEFT JOIN host h ON h.host_id=c.owner_host_id GROUP BY o.csv_id"):
             if r["cluster_id"] not in complete:
                 continue
-            label = queries.csv_name(r)
+            label = queries.csv_name(dict(r))
             paths = [x["path"] for x in conn.execute(f"SELECT path FROM {view} WHERE csv_id=? ORDER BY file_size_bytes DESC LIMIT 50", (r["csv_id"],))]
             yield Cond(rule, "findings", "csv", r["csv_id"], "info", label,
                        f"Volume {label} has {r['n']} {what} ({fmt.bytes_(r['bytes'])}).", r["cluster_id"], for_s=for_s, details={"paths": paths})

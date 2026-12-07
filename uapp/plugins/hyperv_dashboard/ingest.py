@@ -245,7 +245,7 @@ def link_csv_storage(conn, cluster_id: str) -> None:
     heuristic (documented in docs/HYPERV-DASHBOARD.md): the cluster does not report the link directly."""
     vdisks = {r["name"].lower(): r["virtual_disk_id"] for r in conn.execute(
         "SELECT v.name, v.virtual_disk_id FROM virtual_disk v JOIN storage_pool p ON p.pool_id=v.pool_id WHERE p.cluster_id=?", (cluster_id,))}
-    for r in conn.execute("SELECT csv_id, name FROM csv WHERE cluster_id=?", (cluster_id,)).fetchall():
+    for r in conn.execute("SELECT csv_id, name FROM csv WHERE cluster_id=? AND IFNULL(backing_type, '') <> 'local'", (cluster_id,)).fetchall():
         m = _S2D_CSV_RE.match(r["name"] or "")
         vd = vdisks.get(m.group(1).lower()) if m else None
         conn.execute("UPDATE csv SET backing_type=?, virtual_disk_id=? WHERE csv_id=?", ("s2d" if vd else "san", vd, r["csv_id"]))
@@ -397,6 +397,40 @@ def storage_health(conn, metrics: Metrics, env: dict, now: int, node: str, clust
     return {"host_id": hid, "pools": len(pool_ids), "virtual_disks": len(vd_ids), "physical_disks": len(pd_ids)}
 
 
+# ------------------------------------------------------------------ host_volumes (a standalone host's own disks)
+def host_volumes(conn, metrics: Metrics, env: dict, now: int, node: str) -> dict:
+    """Record the fixed local volumes of a host that is NOT in a cluster, as volumes (backing_type 'local') so the same space
+    alerts, charts, VHD scan and findings work for it. A clustered node's local disks are ignored here: its shared volumes
+    are what matter, and they come from the cluster report."""
+    hid, cid = ensure_host(conn, env.get("node") or node, now)
+    cl = conn.execute("SELECT is_clustered FROM cluster WHERE cluster_id=?", (cid,)).fetchone()
+    if cl and cl["is_clustered"]:
+        return {"host_id": hid, "skipped": "clustered"}
+    vols = [v for v in _lst(env["data"]) if v.get("name")]
+    known = conn.execute("SELECT COUNT(*) FROM csv WHERE cluster_id=? AND backing_type='local'", (cid,)).fetchone()[0]
+    if not vols and known:
+        raise IngestWarning(f"The volume report from {env.get('node') or node} was empty, but {known} volume(s) are known. Keeping them.")
+    keep = set()
+    for v in vols:
+        name = _s(v.get("name"), 20).upper()
+        kid = make_csv_id(cid, name)
+        keep.add(kid)
+        size, free = _i(v.get("size_bytes")), _i(v.get("free_bytes"))
+        conn.execute("INSERT INTO csv (csv_id, cluster_id, name, path, owner_host_id, state, io_mode, maintenance_mode, size_bytes, free_bytes, fs_type, "
+                     "backing_type, is_system, last_seen) VALUES (?, ?, ?, ?, ?, 'Online', 'Direct', 0, ?, ?, ?, 'local', ?, ?) "
+                     "ON CONFLICT(csv_id) DO UPDATE SET name=excluded.name, path=excluded.path, owner_host_id=excluded.owner_host_id, state='Online', "
+                     "io_mode='Direct', size_bytes=excluded.size_bytes, free_bytes=excluded.free_bytes, fs_type=excluded.fs_type, backing_type='local', "
+                     "is_system=excluded.is_system, last_seen=excluded.last_seen",
+                     (kid, cid, name, name, hid, size, free, _s(v.get("fs_type"), 20), _i(v.get("is_system"), 0), now))
+        if size and free is not None:
+            metrics.put(conn, "csv", kid, "free_pct", now, 100.0 * free / size, "%")
+            metrics.put(conn, "csv", kid, "free_bytes", now, free, "B")
+    for (kid,) in conn.execute("SELECT csv_id FROM csv WHERE cluster_id=? AND backing_type='local'", (cid,)).fetchall():
+        if kid not in keep:
+            conn.execute("DELETE FROM csv WHERE csv_id=?", (kid,))
+    return {"host_id": hid, "volumes": len(keep)}
+
+
 # ------------------------------------------------------------------ vhd_scan
 def vhd_scan(conn, metrics: Metrics, env: dict, now: int, node: str, csv: str) -> dict:
     rows = [r for r in _lst(env["data"]) if r.get("path")]
@@ -445,6 +479,8 @@ def apply(conn, metrics: Metrics, env: dict, node: str, now: int, *, cluster_id:
         return vm_state(conn, metrics, env, now, node)
     if c == "vm_inventory":
         return vm_inventory(conn, metrics, env, now, node)
+    if c == "host_volumes":
+        return host_volumes(conn, metrics, env, now, node)
     if c == "cluster_state":
         return cluster_state(conn, metrics, env, now, node)
     if c == "storage_health":

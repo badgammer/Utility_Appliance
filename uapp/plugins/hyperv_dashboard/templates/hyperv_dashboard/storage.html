@@ -7,21 +7,22 @@
 <p class="helptext"><label style="display:inline"><input type="checkbox" id="hv-live-toggle" checked> Live</label>
   &middot; Space warns below {{ warn }}% free and is critical below {{ crit }}% (change under Nodes).</p>
 <div id="hv-live">
-<h2>Cluster shared volumes</h2>
+<h2>Volumes</h2>
+<p class="muted small">Cluster shared volumes, and the local disks of a host that is not in a cluster.</p>
 <table>
   <tr><th>Volume</th><th>Owner</th><th>State</th><th style="min-width:200px">Space</th><th>7 days</th><th>Backed by</th><th>VMs</th></tr>
   {% for c in csvs %}
   <tr>
-    <td><strong>{{ c.label }}</strong><br><span class="muted small">{{ c.cluster_name }}{% if c.fs_type %} &middot; {{ c.fs_type }}{% endif %}</span></td>
+    <td><strong>{{ c.label }}</strong>{% if c.is_system %} <span class="badge">system drive</span>{% endif %}<br><span class="muted small">{{ c.cluster_name }}{% if c.fs_type %} &middot; {{ c.fs_type }}{% endif %}</span></td>
     <td>{{ c.owner_name or '-' }}</td>
     <td>{{ badge(c.state or '-', 'ok' if c.state == 'Online' else 'err') }}
         {% if c.maintenance_mode %}<br>{{ badge('maintenance', 'warn') }}{% elif c.io_mode and c.io_mode != 'Direct' %}<br>{{ badge('redirected I/O', 'warn') }}<br><span class="muted small">{{ c.io_mode }}{% if c.redirected_reason %}: {{ c.redirected_reason }}{% endif %}</span>{% endif %}</td>
     <td>{{ space_bar(c.free_pct, warn, crit) }}<span class="small">{{ c.free_bytes|hv_bytes }} free of {{ c.size_bytes|hv_bytes }}{% if c.free_pct is not none %} ({{ '%.1f' % c.free_pct }}%){% endif %}</span></td>
     <td>{{ hv_spark(spark[c.csv_id], width=90, height=22, ymax=100, unit='%') }}</td>
-    <td class="small">{% if c.backing_type == 's2d' %}Storage Spaces Direct{% if c.vdisk_name %}<br>{{ c.vdisk_name }}{% if c.resiliency %} &middot; {{ c.resiliency }}{% endif %}{% endif %}{% elif c.backing_type == 'san' %}SAN or other{% else %}-{% endif %}</td>
+    <td class="small">{% if c.backing_type == 'local' %}Local disk{% elif c.backing_type == 's2d' %}Storage Spaces Direct{% if c.vdisk_name %}<br>{{ c.vdisk_name }}{% if c.resiliency %} &middot; {{ c.resiliency }}{% endif %}{% endif %}{% elif c.backing_type == 'san' %}SAN or other{% else %}-{% endif %}</td>
     <td>{{ c.vms }}</td>
   </tr>
-  {% else %}<tr><td colspan="7" class="muted">No cluster shared volumes. (A standalone host has none.)</td></tr>{% endfor %}
+  {% else %}<tr><td colspan="7" class="muted">No volumes yet. A host that is not in a cluster shows its local disks here after the first poll of its volumes (a few seconds).</td></tr>{% endfor %}
 </table>
 
 {% if s.pools %}
@@ -52,7 +53,9 @@
       <td>{{ d.read_errors if d.read_errors is not none else '-' }} / {{ d.write_errors if d.write_errors is not none else '-' }}</td></tr>{% endfor %}
 </table>
 {% elif csvs and not s.pools %}
-<p class="muted small">No storage pool or physical disk information. That is normal for a SAN or a standalone host. On Storage Spaces Direct, check the <a href="{{ url_for('.collectors_page') }}">Collectors</a> page: the storage collector may be failing, which usually means the run-as account lacks a right.</p>
+<p class="muted small">No storage pool or physical disk information.
+  {% if csvs|selectattr('backing_type', 'equalto', 'local')|list %}A single host's disks are listed above by drive letter. The health of the physical disks appears here when Windows can see the disks themselves; behind a hardware RAID controller it usually cannot, so use the controller's own tools for drive health. If the host has plain disks and this is still empty, the storage collector may be failing: see <a href="{{ url_for('.collectors_page') }}">Collectors</a> (it usually means the run-as account lacks a right; see <span class="mono">-Elevate</span> in the node kit's SETUP.md).
+  {% else %}That is normal for a SAN. On Storage Spaces Direct, check the <a href="{{ url_for('.collectors_page') }}">Collectors</a> page: the storage collector may be failing, which usually means the run-as account lacks a right.{% endif %}</p>
 {% endif %}
 
 {% if s.jobs %}

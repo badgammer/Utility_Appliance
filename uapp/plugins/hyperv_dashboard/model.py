@@ -30,12 +30,50 @@ COLLECTORS = {
     "cluster_state":  Spec("Get-HvDashClusterState",  "fast", "cluster", 1),
     "storage_health": Spec("Get-HvDashStorageHealth", "slow", "cluster", 2),
     "host_info":      Spec("Get-HvDashHostInfo",      "slow", "node", 2),
+    "host_volumes":   Spec("Get-HvDashLocalVolumes",  "slow", "node", 2),
     "vm_inventory":   Spec("Get-HvDashVmInventory",   "slow", "node", 3),
     "vhd_scan":       Spec("Get-HvDashVhdScan",       "slow", "csv", 4),
 }
 
-# The same rule the node enforces (ValidatePattern in Get-HvDashVhdScan): a CSV root or a bare drive root, no "..".
-CSV_PATH_RE = re.compile(r"^(?:[A-Za-z]:\\ClusterStorage\\[^\\]+|[A-Za-z]:\\)$")
+# The same rules the node enforces, written out ONCE here and copied verbatim into the node module (a test compares the
+# two). They decide what the JEA endpoint may be asked to read, so they are deliberately narrow.
+#
+# -CsvPath: a cluster shared volume root and nothing else.
+CSV_PATH_PATTERN = r"^[A-Za-z]:\\ClusterStorage\\[^\\]+$"
+CSV_PATH_RE = re.compile(CSV_PATH_PATTERN)
+
+# -Folder (a standalone host's VM storage): a folder on a local drive that is not an operating-system location.
+FOLDER_FORM_PATTERN = r'^[A-Za-z]:\\(?:[^\\/:*?"<>|\r\n]+(?:\\[^\\/:*?"<>|\r\n]+)*\\?)?$'
+FOLDER_DENY_PATTERNS = (
+    r"^[A-Za-z]:\\(?:Windows|Program Files|Program Files \(x86\)|\$Recycle\.Bin|System Volume Information|Recovery|PerfLogs"
+    r"|Documents and Settings|Boot|Config\.Msi|MSOCache)(?:\\|$)",
+    r"^[A-Za-z]:\\Users(?:$|\\(?!Public(?:\\|$)))",                                         # any profile except Public
+    r"^[A-Za-z]:\\ProgramData(?:$|\\(?!Microsoft\\Windows\\Hyper-V(?:\\|$)))",             # only Hyper-V's own folder
+)
+FOLDER_MAX = 260
+_FOLDER_FORM_RE = re.compile(FOLDER_FORM_PATTERN, re.I)
+_FOLDER_DENY_RES = tuple(re.compile(p, re.I) for p in FOLDER_DENY_PATTERNS)
+
+
+def check_scan_folder(path, system_drive: str = None) -> str:
+    """'' if `path` may be scanned, else why not. `system_drive` ('C:') refuses that drive's bare root: the node enforces the
+    same rule with $env:SystemDrive, so a standalone host never walks all of C:\\."""
+    if not isinstance(path, str) or not path or len(path) > FOLDER_MAX:
+        return "is not a usable path"
+    if not _FOLDER_FORM_RE.match(path):
+        return "is not a folder on a local drive (for example D:\\VMs)"
+    if ".." in path:
+        return "must not contain '..'"
+    if any(r.search(path) for r in _FOLDER_DENY_RES):
+        return "is an operating-system location"
+    if re.match(r"^[A-Za-z]:\\$", path) and system_drive and path[:2].upper() == system_drive.upper():
+        return "is the whole system drive; name the folder that holds the VMs"
+    return ""
+
+
+def folder_drive(path: str) -> str:
+    """'d:\\VMs\\x' -> 'D:'"""
+    return path[:2].upper() if len(path) >= 2 and path[1] == ":" else ""
 
 # Failure kinds that mean "the appliance could not talk to the node". They mark the node unreachable. Anything else
 # (the collector ran and failed, or returned something odd) says nothing about whether the node is reachable.

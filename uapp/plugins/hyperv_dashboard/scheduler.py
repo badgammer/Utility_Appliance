@@ -6,6 +6,8 @@ WHERE EACH COLLECTOR RUNS (model.COLLECTORS says which level each is)
   node level     host_state, vm_state, host_info, vm_inventory   on EVERY listed node
   cluster level  cluster_state, storage_health                   on ONE node per cluster (the group's "lead")
   csv level      vhd_scan                                        one task per CSV, on the node that owns the volume
+  local level    host_volumes, and vhd_scan of folders           a node that is NOT in a cluster: its own disks, and the folders
+                                                                 its VMs live in (localscan.py decides which)
 
 THE LEAD of a group is the first reachable node in the order the nodes are listed, and it is sticky: it changes only when
 it stops being reachable or when the cluster collectors fail on it three times in a row (a node whose WinRM answers but
@@ -27,8 +29,8 @@ STALE_INFLIGHT = 3600 + 600          # longer than any call can legitimately tak
 
 _INTERVAL_KEY = {"host_state": "fast_interval", "vm_state": "fast_interval", "cluster_state": "cluster_interval",
                  "storage_health": "storage_interval", "host_info": "inventory_interval", "vm_inventory": "inventory_interval",
-                 "vhd_scan": "vhd_interval"}
-_FIRST = {"host_state": 0.0, "vm_state": 0.5, "cluster_state": 1.0, "host_info": 2.0, "storage_health": 4.0,
+                 "host_volumes": "storage_interval", "vhd_scan": "vhd_interval"}
+_FIRST = {"host_state": 0.0, "vm_state": 0.5, "cluster_state": 1.0, "host_info": 2.0, "host_volumes": 3.0, "storage_health": 4.0,
           "vm_inventory": 6.0, "vhd_scan": 20.0}
 
 
@@ -58,7 +60,8 @@ class Topology:
     nodes: list                                   # the node list, in the order configured
     reachable: dict = field(default_factory=dict)  # node -> bool; a node never polled is treated as reachable
     cluster_of: dict = field(default_factory=dict)  # node -> cluster id, for nodes known to be in a real cluster
-    csvs: list = field(default_factory=list)       # [(csv_id, path, owner node as listed or None)]
+    csvs: list = field(default_factory=list)       # [(csv_id, path, owner node as listed or None)]: cluster shared volumes
+    scans: list = field(default_factory=list)      # [(csv_id, node, [folders])]: a standalone host's local volumes worth searching
 
     def group_key(self, node: str) -> str:
         return self.cluster_of.get(node) or f"solo:{node}"
@@ -123,7 +126,10 @@ class Scheduler:
         if immediate:
             return self._due_immediate(now, topo)
         for i, node in enumerate(topo.nodes):
-            for c, stagger in (("host_state", i * 0.3), ("vm_state", i * 0.3), ("host_info", i * 1.0), ("vm_inventory", i * 2.0)):
+            for c, stagger in (("host_state", i * 0.3), ("vm_state", i * 0.3), ("host_info", i * 1.0), ("vm_inventory", i * 2.0),
+                               ("host_volumes", i * 1.0)):
+                if c == "host_volumes" and node in topo.cluster_of:
+                    continue                                   # a clustered node's disks are its shared volumes (cluster_state)
                 self._consider(out, seen, Task(("node", node, c), node, c), now, _FIRST[c] + stagger)
         for gkey, members in topo.groups().items():
             if not members:
@@ -139,6 +145,10 @@ class Scheduler:
                 continue                                  # an owner we do not poll cannot be scanned from here
             self._consider(out, seen, Task(("csv", cid), node, "vhd_scan", {"CsvPath": [path]}, target=cid, csv=cid), now,
                            _FIRST["vhd_scan"] + j * 20.0)
+        for j, (cid, node, folders) in enumerate(topo.scans):
+            if node in topo.nodes and folders:
+                self._consider(out, seen, Task(("scan", cid), node, "vhd_scan", {"Folder": list(folders)}, target=cid, csv=cid), now,
+                               _FIRST["vhd_scan"] + (len(topo.csvs) + j) * 20.0)
         for key in [k for k in self.state if k not in seen and self.state[k].inflight_since is None]:
             del self.state[key]                           # a node or volume that is no longer listed
         out.sort(key=lambda t: (t.priority, t.node))
@@ -149,7 +159,9 @@ class Scheduler:
         try:
             out = []
             for i, node in enumerate(topo.nodes):
-                for c in ("host_state", "vm_state", "host_info", "vm_inventory"):
+                for c in ("host_state", "vm_state", "host_info", "vm_inventory", "host_volumes"):
+                    if c == "host_volumes" and node in topo.cluster_of:
+                        continue
                     out.append(Task(("node", node, c), node, c))
             for gkey, members in topo.groups().items():
                 lead = self.lead_of(gkey, members, topo.reachable)
@@ -161,6 +173,9 @@ class Scheduler:
                 node = listed.get((owner or "").lower())
                 if node and path:
                     out.append(Task(("csv", cid), node, "vhd_scan", {"CsvPath": [path]}, target=cid, csv=cid))
+            for cid, node, folders in topo.scans:
+                if node in topo.nodes and folders:
+                    out.append(Task(("scan", cid), node, "vhd_scan", {"Folder": list(folders)}, target=cid, csv=cid))
             out.sort(key=lambda t: (t.priority, t.node))
             return out
         finally:

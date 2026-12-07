@@ -11,12 +11,14 @@ instead of breaking the collector.
 import copy
 import re
 
-from uapp.plugins.hyperv_dashboard.model import short_name
+from uapp.plugins.hyperv_dashboard.model import check_scan_folder, short_name
 
 MAX_NODES = 64
+MAX_SCAN_FOLDERS = 32
 
 DEFAULTS = {
     "nodes": [],
+    "scan_folders": [],         # extra folders to search for disk files on a standalone host (see localscan.py)
     # --- how to reach a node
     "endpoint": "HvDashCollector",
     "port": 5986,
@@ -129,6 +131,41 @@ def parse_nodes(items) -> list:
     return out
 
 
+def parse_scan_folders(text) -> list:
+    """Windows folder paths, one per line. Trailing backslashes are dropped (except on a drive root), duplicates removed,
+    and every entry must satisfy the same rule the node enforces (model.check_scan_folder). Raises ConfigError naming each bad one."""
+    lines = [str(x) for x in text] if isinstance(text, (list, tuple)) else str(text or "").splitlines()
+    out, bad, seen = [], [], set()
+    for raw in lines:
+        p = raw.strip()
+        if not p:
+            continue
+        if len(p) > 3:
+            p = p.rstrip("\\")
+        why = check_scan_folder(p)
+        if why:
+            bad.append(f"{p[:60]} {why}")
+            continue
+        if p.lower() not in seen:
+            seen.add(p.lower())
+            out.append(p)
+    if bad:
+        raise ConfigError("; ".join(bad[:4]))
+    if len(out) > MAX_SCAN_FOLDERS:
+        raise ConfigError(f"At most {MAX_SCAN_FOLDERS} folders.")
+    return out
+
+
+def _valid_scan_folders(items) -> list:
+    keep = []
+    for item in (items if isinstance(items, (list, tuple)) else []):
+        try:
+            keep += parse_scan_folders([item])
+        except ConfigError:
+            continue
+    return parse_scan_folders(keep)
+
+
 def clean_username(value: str) -> str:
     u = str(value or "").strip()
     if len(u) > 128 or any(ord(c) < 32 or ord(c) == 127 for c in u):
@@ -174,6 +211,7 @@ def load(ctx) -> dict:
         if lo <= v <= hi:
             cfg[key] = v
     cfg["nodes"] = _valid_nodes(saved.get("nodes") or [])
+    cfg["scan_folders"] = _valid_scan_folders(saved.get("scan_folders") or [])
     ep = str(saved.get("endpoint") or "")
     cfg["endpoint"] = ep if _ENDPOINT_RE.match(ep) else DEFAULTS["endpoint"]
     cfg["auth"] = saved.get("auth") if saved.get("auth") in AUTHS else DEFAULTS["auth"]
@@ -201,6 +239,10 @@ def from_form(form, existing: dict) -> tuple:
         cfg["nodes"] = parse_nodes(form.get("nodes", ""))
     except ConfigError as exc:
         errors.append(f"Nodes: {exc}")
+    try:
+        cfg["scan_folders"] = parse_scan_folders(form.get("scan_folders", ""))
+    except ConfigError as exc:
+        errors.append(f"Folders to search: {exc}")
     ep = (form.get("endpoint") or "").strip()
     if not _ENDPOINT_RE.match(ep):
         errors.append("Endpoint name: letters, digits, '.', '_' and '-' only (default HvDashCollector).")
@@ -242,6 +284,7 @@ def echo(form, cfg: dict) -> dict:
     echoed: the page shows only that one is stored.)"""
     out = dict(cfg)
     out["nodes"] = split_list(form.get("nodes", ""))
+    out["scan_folders"] = [x.strip() for x in str(form.get("scan_folders", "")).splitlines() if x.strip()]
     for key in ("endpoint", "auth", "username", "ca_pem"):
         out[key] = form.get(key, "")
     out["ssl"] = form.get("ssl") == "on"

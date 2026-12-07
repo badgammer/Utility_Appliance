@@ -18,7 +18,7 @@ import time
 
 from uapp.core import system
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 SCHEMA_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "schema.sql")
 
 
@@ -63,6 +63,7 @@ def connect(ctx) -> sqlite3.Connection:
                 if conn.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
                     with open(SCHEMA_FILE) as f:
                         conn.executescript(f.read())
+                    _migrate(conn)
                     conn.execute(f"PRAGMA user_version = {int(SCHEMA_VERSION)}")
     except sqlite3.Error as exc:
         raise HvError(f"Cannot open the dashboard database {path}: {exc}") from exc
@@ -72,6 +73,18 @@ def connect(ctx) -> sqlite3.Connection:
         except OSError:
             pass
     return conn
+
+
+def _migrate(conn) -> None:
+    """Bring a database made by an older version up to date. CREATE TABLE IF NOT EXISTS does not add a column to a table that
+    already exists, so every column added after version 1 is added here. Idempotent."""
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(csv)")}
+    if "is_system" not in cols:
+        try:
+            conn.execute("ALTER TABLE csv ADD COLUMN is_system INTEGER NOT NULL DEFAULT 0")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column" not in str(exc).lower():
+                raise
 
 
 def now() -> int:

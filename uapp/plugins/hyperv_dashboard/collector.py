@@ -22,7 +22,7 @@ import threading
 import time
 from dataclasses import dataclass
 
-from uapp.plugins.hyperv_dashboard import alerts, config, history, ingest, queries
+from uapp.plugins.hyperv_dashboard import alerts, config, history, ingest, localscan, queries
 from uapp.plugins.hyperv_dashboard import db as hvdb
 from uapp.plugins.hyperv_dashboard.model import COLLECTORS, short_name
 from uapp.plugins.hyperv_dashboard.scheduler import Scheduler, Task, Topology
@@ -197,10 +197,15 @@ class Runtime:
             if r:
                 cluster_of[n] = r["cluster_id"]
         by_short = {short_name(n): n for n in nodes}
-        csvs = []
-        for r in self.conn.execute("SELECT csv_id, path, owner_host_id FROM csv WHERE path IS NOT NULL ORDER BY csv_id"):
+        csvs, scans = [], []
+        for r in self.conn.execute("SELECT csv_id, path, owner_host_id FROM csv WHERE path IS NOT NULL AND IFNULL(backing_type, '') <> 'local' ORDER BY csv_id"):
             csvs.append((r["csv_id"], r["path"], by_short.get(r["owner_host_id"])))
-        return Topology(nodes=nodes, reachable=reach, cluster_of=cluster_of, csvs=csvs)
+        for r in self.conn.execute("SELECT csv_id, name, owner_host_id, is_system FROM csv WHERE backing_type='local' ORDER BY csv_id"):
+            node = by_short.get(r["owner_host_id"])
+            folders = localscan.folders_for(self.conn, self.cfg, r["owner_host_id"], r["name"], bool(r["is_system"])) if node else []
+            if folders:
+                scans.append((r["csv_id"], node, folders))
+        return Topology(nodes=nodes, reachable=reach, cluster_of=cluster_of, csvs=csvs, scans=scans)
 
     # ------------------------------------------------------------------ the loop
     def _worker(self, node: str, lane: str) -> LaneWorker:
@@ -286,7 +291,7 @@ class Runtime:
         time. Returns [Result]. (First the per-node and cluster collectors, which teach the appliance what the clusters
         and volumes are; then the storage and VHD ones, which need that.)"""
         out = []
-        for phase in (("host_state", "host_info", "vm_state", "vm_inventory", "cluster_state"), ("storage_health", "vhd_scan")):
+        for phase in (("host_state", "host_info", "host_volumes", "vm_state", "vm_inventory", "cluster_state"), ("storage_health", "vhd_scan")):
             self.topo = self.build_topology()
             sched = Scheduler(intervals_of(self.cfg))
             for t in sched.due(self.clock(), self.topo, immediate=True):

@@ -32,6 +32,13 @@ def host_info(name="HV01"):
                                        "mac": "AA-BB-CC-00-00-02", "link_speed_bps": 25_000_000_000, "status": "Up", "is_virtual": 1, "vswitch_name": None}]}, name)
 
 
+def host_volumes(node="HV01", free_c=80 * GB, free_d=1200 * GB):
+    """A host's fixed local disks as the node reports them (Win32_LogicalDisk). Names are what the node sends: 'D:' with no backslash."""
+    return env("host_volumes", [
+        {"volume_id": "C:", "name": "C:", "path": "C:", "label": "OS", "fs_type": "NTFS", "size_bytes": 200 * GB, "free_bytes": free_c, "is_system": 1},
+        {"volume_id": "D:", "name": "D:", "path": "D:", "label": "Data", "fs_type": "NTFS", "size_bytes": 2 * TB, "free_bytes": free_d, "is_system": 0}], node)
+
+
 def vm(vid, name, state="Running", cpu=4.0, mem=8192, demand=6000, clustered=1, cpus=4, heartbeat="OkApplicationsHealthy"):
     return {"vm_id": vid, "name": name, "state": state, "health": "Critical" if "Critical" in state else "OK", "generation": 2, "cpu_count": cpus,
             "cpu_pct": cpu if state == "Running" else 0.0, "memory_assigned_mb": mem if state == "Running" else 0,
@@ -124,6 +131,18 @@ def vhd_scan(root=VOL1, node="HV01"):
     return env("vhd_scan", files, node)
 
 
+def sa_scan(node="SA01", with_orphan=True):
+    """What a scan of D:\\VMs finds on the standalone host: its VM's disk, and (planted) a deleted VM's leftover disk and change-tracking file."""
+    root = r"D:\VMs"
+    files = [vhd_file(root + r"\lab01\lab01.vhdx", root=root)]
+    if with_orphan:
+        files += [vhd_file(root + r"\old-test\old-test.vhdx", size=60 * GB, fsize=22 * GB, root=root)]
+        rct = vhd_file(root + r"\old-test\old-test.vhdx.rct", "rct", None, None, None, 1 * GB, root=root)
+        rct.update(vhd_type=None, size_bytes=None, is_readable=None)
+        files.append(rct)
+    return env("vhd_scan", files, node)
+
+
 NODES = {"HV01": "cluster", "HV02": "cluster", "SA01": "standalone"}
 
 
@@ -134,6 +153,7 @@ def write_world(root, **over):
     for n in ("HV01", "HV02"):
         files[f"{n}/host_state"] = host_state(n, cpu=12.0 if n == "HV01" else 30.0)
         files[f"{n}/host_info"] = host_info(n)
+        files[f"{n}/host_volumes"] = host_volumes(n)                      # a clustered node reports its local disks too; the appliance ignores them
         files[f"{n}/vm_state"] = vm_state(n)
         files[f"{n}/vm_inventory"] = vm_inventory(n)
         files[f"{n}/cluster_state"] = cluster_state(n)
@@ -144,6 +164,8 @@ def write_world(root, **over):
     sa = "SA01"
     files[f"{sa}/host_state"] = host_state(sa, cpu=5.0, used_mb=12000, total_mb=65536)
     files[f"{sa}/host_info"] = host_info(sa)
+    files[f"{sa}/host_volumes"] = host_volumes(sa)
+    files[f"{sa}/vhd_scan"] = sa_scan(sa)
     files[f"{sa}/vm_state"] = vm_state(sa)
     files[f"{sa}/vm_inventory"] = env("vm_inventory", [{"vm_id": VMS[sa][0]["vm_id"], "name": "lab01", "config_path": r"D:\VMs\lab01", "checkpoint_count": 0,
                                                        "primary_ip": "10.1.0.5", "disks": [vdisk(r"D:\VMs\lab01\lab01.vhdx")], "nics": []}], sa)

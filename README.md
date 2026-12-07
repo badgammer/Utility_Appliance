@@ -21,7 +21,7 @@ sudo uappctl plugin enable hyperv-dashboard  # read-only Hyper-V / cluster / S2D
 | Job queue and worker | **Done (phase 1).** Timers and buttons queue jobs; `uapp-worker` runs them. Jobs page, retries, timeouts. |
 | `ping-monitor` | **Done (phase 2).** Ping or TCP checks every minute, status page, DOWN and recovered emails, parent devices. See `docs/PING-MONITOR.md`. |
 | `smtp-relay` | **Done (phase 3).** An SMTP relay for devices that cannot authenticate, delivering through Microsoft 365 with the alerts' app registration. Queued on disk, refuses everyone until you list networks. See `docs/SMTP-RELAY.md`. |
-| `hyperv-dashboard` | **Built (phase 4); the PowerShell node kit has not yet run on a real host.** Live host and VM load, cluster and volume health, storage, orphaned VHD files and hidden checkpoint chains, with email alerts. Pulls from a locked-down JEA endpoint on each host. See `docs/HYPERV-DASHBOARD.md`. |
+| `hyperv-dashboard` | **Built (phase 4); the PowerShell node kit has not yet run on a real host.** Live host and VM load, cluster and volume health, storage, orphaned VHD files and hidden checkpoint chains, with email alerts. Works for a cluster and for a **single host in a workgroup**. Pulls from a locked-down JEA endpoint on each host. See `docs/HYPERV-DASHBOARD.md`. |
 | Windows certificate targets | Planned (phase 5): IIS hardening, RD Gateway, Web Access, Broker, RDP listener. See "Roadmap" below. |
 
 Phase 5 does not depend on phase 4.
@@ -41,7 +41,7 @@ Phase 5 does not depend on phase 4.
 ## What this repository does and does not give you yet
 
 Phase 0 proves the plugin contract on code that already worked in production. Everything that was
-testable without a real appliance is covered by the test suite (`pytest`, 986 tests; one ICMP test is
+testable without a real appliance is covered by the test suite (`pytest`, 1421 tests; one ICMP test is
 skipped on a host that forbids unprivileged ICMP). Things that
 **have not been run** and need a first pass on a real host:
 
@@ -119,6 +119,10 @@ walkthrough), then list the hosts and the account to connect with.
 - **Read-only and customer-specific.** The collector signs in to a locked-down PowerShell endpoint (JEA) on each host that exposes
   seven fixed functions and nothing else. The appliance listens on no new port and nothing is installed on the hosts but a small
   module. There is no MSP console.
+- **The appliance writes the install command.** **Hyper-V > Nodes > Install on a host** downloads one script, `Install-HvDash.ps1`, with the whole node kit inside it and your settings filled in; copy it to the host and run it (`-WhatIf` first).
+- **A single host in a workgroup works too.** `Install-HvDashNode.ps1 -Local` needs no Active Directory: a local account, a virtual account limited
+  to *Hyper-V Administrators*, and an optional self-signed certificate that the appliance is told to trust. The host's own disks are watched like cluster
+  volumes, and disk findings search the folders its VMs live in.
 - **Live view.** Host and VM CPU and memory, cluster node state, volume space and redirected I/O, pools and physical disks, with
   charts from 6 hours to 30 days.
 - **Findings other tools miss.** Disk files no VM uses, change-tracking files whose disk is gone, VMs whose chain contains

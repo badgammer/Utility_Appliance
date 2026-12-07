@@ -30,10 +30,10 @@ def stat(conn, node, collector_name, target=""):
 
 def test_a_one_shot_poll_learns_everything_in_the_right_order(rt):
     results = rt.poll_once()
-    assert len(results) == 19 and all(r.ok for r in results)
-    assert [r.task.collector for r in results][-2:] == ["vhd_scan", "vhd_scan"]       # volumes are scanned only after the cluster taught us their names
+    assert len(results) == 23 and all(r.ok for r in results)
+    assert [r.task.collector for r in results][-3:] == ["vhd_scan"] * 3               # volumes are scanned only after the cluster / the host taught us their names
     t = queries.totals(rt.conn)
-    assert (t["hosts"], t["vms"], t["csvs"]) == (3, 6, 2)
+    assert (t["hosts"], t["vms"], t["csvs"]) == (3, 6, 4)                              # two cluster volumes and the standalone host's C: and D:
     assert {c["name"] for c in queries.clusters(rt.conn)} == {"HV-CL1", "SA01"}
 
 
@@ -48,13 +48,15 @@ def test_a_failing_node_is_recorded_and_the_others_carry_on(rt):
 
 def test_the_live_loop_polls_on_schedule_with_worker_threads(rt):
     hvhelp.settle(rt, rt.test_clock, seconds=50)
+    assert rt.conn.execute("SELECT COUNT(*) FROM vhd_file").fetchone()[0] == 8        # the cluster's scans have run; the standalone host's is staggered behind them
+    hvhelp.settle(rt, rt.test_clock, seconds=40)
     t = queries.totals(rt.conn)
-    assert (t["hosts"], t["vms"], t["csvs"]) == (3, 6, 2)
+    assert (t["hosts"], t["vms"], t["csvs"]) == (3, 6, 4)
     assert stat(rt.conn, "HV01", "host_state")["ok_count"] >= 3                        # polled again and again, not once
     assert stat(rt.conn, "HV01", "storage_health")["ok_count"] == 1 and stat(rt.conn, "HV02", "storage_health") is None      # the lead only
     assert stat(rt.conn, "HV01", "cluster_state")["ok_count"] >= 2
     assert stat(rt.conn, "HV02", "cluster_state")["ok_count"] == 1                     # asked once, before the cluster was known; after that only the lead
-    assert rt.conn.execute("SELECT COUNT(*) FROM vhd_file").fetchone()[0] == 8
+    assert rt.conn.execute("SELECT COUNT(*) FROM vhd_file").fetchone()[0] == 11                    # 7 + 1 on the cluster's volumes, 3 on the standalone host's D:\\VMs
     assert {w.lane for w in rt.workers.values()} == {"fast", "slow"} and len(rt.workers) == 6
 
 

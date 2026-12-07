@@ -32,8 +32,8 @@ def test_commands_refuse_to_run_as_root(hv_ctx, monkeypatch, capsys):
 def test_poll_runs_every_collector_and_prints_the_timings(env, capsys):
     assert cli.poll(env, []) == 0
     o, e = out(capsys)
-    assert "Polling 3 node(s) once" in o and o.count("  ok ") == 19 and "FAILED" not in o
-    assert "host_state" in o and "vhd_scan" in o and "node-side" in o and "19 call(s), 0 problem(s). Now known: 3 host(s), 6 VM(s), 2 volume(s)." in o
+    assert "Polling 3 node(s) once" in o and o.count("  ok ") == 23 and "FAILED" not in o
+    assert "host_state" in o and "vhd_scan" in o and "node-side" in o and "23 call(s), 0 problem(s). Now known: 3 host(s), 6 VM(s), 4 volume(s)." in o
 
 
 def test_poll_reports_failures_by_kind_and_exits_nonzero(env, monkeypatch, tmp_path, capsys):
@@ -87,7 +87,7 @@ def test_status_shows_nodes_and_collector_timings(env, capsys):
     assert cli.status(env, []) == 0
     o, _ = out(capsys)
     assert "Collector: NOT RUNNING (uapp-plugin-hyperv-dashboard-collector.service)" in o and "no heartbeat yet" in o
-    assert "3 host(s), 6 VM(s) (5 running), 2 volume(s)" in o and "answering" in o and "UNREACHABLE" not in o and "storage_health" in o
+    assert "3 host(s), 6 VM(s) (5 running), 4 volume(s)" in o and "answering" in o and "UNREACHABLE" not in o and "storage_health" in o
 
 
 def test_status_names_the_reason_when_idle(hv_ctx, capsys):

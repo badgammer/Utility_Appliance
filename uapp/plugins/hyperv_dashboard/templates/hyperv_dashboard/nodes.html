@@ -10,7 +10,7 @@
 {% endmacro %}
 
 {% if problem %}<div class="hv-note">{{ problem }}</div>{% endif %}
-<p class="muted">The collector signs in to a small locked-down endpoint on each Hyper-V host and asks it fixed, read-only questions. Nothing here can change a host. Install the endpoint first (<a href="{{ url_for('.nodekit') }}">download the node kit</a>, then follow its SETUP.md), then list the hosts and the account to sign in with.</p>
+<p class="muted">The collector signs in to a small locked-down endpoint on each Hyper-V host and asks it fixed, read-only questions. Nothing here can change a host. Install the endpoint on each host first (<a href="#install">download a ready-to-run installer</a> below), then list the hosts and the account to sign in with.</p>
 
 {% if unlisted %}
 <div class="hv-note">The cluster reports hosts that are not in your list: <strong>{% for u in unlisted %}{{ u.name }}{% if not loop.last %}, {% endif %}{% endfor %}</strong>. Add them, or their VMs will be missing from the dashboard.</div>
@@ -26,9 +26,23 @@
   </div>
 
   <div class="card">
+    <h3 style="margin-top:0">Disk files on a host that is not in a cluster</h3>
+    <p class="helptext">A cluster's volumes are searched from their roots. A single host has no such thing, so the dashboard searches the folders its VMs were found in, and any you add here. This is how orphaned disk files and leftover checkpoint chains are found.</p>
+    {% if single_hosts %}
+      {% for name, folders in single_hosts %}
+      <p class="small"><strong>{{ name }}</strong> is searched in:
+        {% if folders %}{% for f in folders %}<span class="mono">{{ f }}</span>{% if not loop.last %}, {% endif %}{% endfor %}{% else %}<span class="muted">nothing yet (waiting for the first VM inventory)</span>{% endif %}</p>
+      {% endfor %}
+    {% endif %}
+    <label for="f-scan">Also search these folders (one per line, at most {{ max_folders }})</label>
+    <textarea id="f-scan" name="scan_folders" rows="3" spellcheck="false" placeholder="D:\VMs">{{ cfg.scan_folders|join('\n') }}</textarea>
+    <p class="helptext">Add the folder that holds your VM folders, for example <span class="mono">D:\Hyper-V</span>, if the list above misses it. Operating-system folders (Windows, Program Files, other users' profiles) and the whole system drive are refused, here and on the host. A folder that does not exist on a host is skipped.</p>
+  </div>
+
+  <div class="card">
     <h3 style="margin-top:0">How to connect</h3>
     <div class="hv-grid-2">
-      <div><label for="f-username">Connect account</label><input type="text" id="f-username" name="username" value="{{ cfg.username }}" placeholder="CORP\svc-hvdash-conn"></div>
+      <div><label for="f-username">Connect account</label><input type="text" id="f-username" name="username" value="{{ cfg.username }}" placeholder="CORP\svc-hvdash-conn  or  hvdash-conn (local account)"></div>
       <div><label for="f-password">Password</label><input type="password" id="f-password" name="password" value="" autocomplete="new-password" placeholder="{{ 'saved; leave blank to keep it' if has_password else '' }}"></div>
       <div><label for="f-endpoint">Endpoint name on the nodes</label><input type="text" id="f-endpoint" name="endpoint" value="{{ cfg.endpoint }}"></div>
       <div><label for="f-auth">Sign-in method</label><select id="f-auth" name="auth">{% for a in auths %}<option value="{{ a }}" {{ 'selected' if cfg.auth == a }}>{{ a }}</option>{% endfor %}</select></div>
@@ -40,7 +54,7 @@
       {{ num('connect_timeout') }}
       {{ num('call_timeout') }}
     </div>
-    <p class="helptext">The connect account should be an ordinary domain user that is only in the connect group the endpoint was installed with. It cannot log on to a host or run anything but the collectors. NTLM works from this Linux appliance with no extra setup; Kerberos needs the appliance to be configured for your realm. Plain HTTP (port 5985) still encrypts NTLM traffic at the message level, but HTTPS is better.</p>
+    <p class="helptext">The connect account should be an ordinary account that is only in the connect group the endpoint was installed with: a domain user, or on a host in a workgroup the local user the installer creates (enter just its name, or <span class="mono">HOSTNAME\hvdash-conn</span>). It cannot log on to a host or run anything but the collectors. NTLM works from this Linux appliance with no extra setup; Kerberos needs the appliance to be configured for your realm. Plain HTTP (port 5985) still encrypts NTLM traffic at the message level, but HTTPS is better.</p>
     <label for="f-ca">CA certificate to trust (optional, PEM)</label>
     <textarea id="f-ca" name="ca_pem" rows="4" spellcheck="false" placeholder="-----BEGIN CERTIFICATE-----">{{ cfg.ca_pem }}</textarea>
     <p class="helptext">If the nodes' WinRM certificates come from your own CA, paste its certificate here so they can be checked. Paste a certificate only, never a private key.</p>
@@ -77,7 +91,35 @@
   {% else %}<tr><td colspan="3" class="muted">Save a node list first.</td></tr>{% endfor %}
 </table>
 
-<h2>The node kit</h2>
-<p>The PowerShell module and installer that go on each host. <a class="btn btn-secondary btn-small" href="{{ url_for('.nodekit') }}">Download HvDash-NodeKit.zip</a></p>
-<p class="muted small">Its SETUP.md walks through it: a connect group and account, a group-managed service account the endpoint runs as, and <code>Install-HvDashNode.ps1</code> on each host (use <code>-WhatIf</code> first). Re-run the installer from this appliance's current kit after an update: the plugin and the module are versioned together.</p>
+<h2 id="install">Install on a host</h2>
+<p class="muted">Download <strong>one script</strong>, copy it to the Hyper-V host, and run it in an elevated PowerShell prompt (add <code>-WhatIf</code> first). The collector module is inside it, and it checks that it arrived intact. Nothing secret is in the file: if it has to create a local account it asks for that account's password on the host. The script always matches this appliance's version, so download a new one after you update the appliance.</p>
+<div class="hv-grid-2">
+  <form method="get" action="{{ url_for('.installer_script') }}" class="card" autocomplete="off">
+    <input type="hidden" name="mode" value="local">
+    <h3 style="margin-top:0">A single host in a workgroup</h3>
+    <p class="helptext">No domain needed: it creates a local account, and (below) an HTTPS listener with a certificate for you to paste into "CA certificate to trust" above.</p>
+    <div class="checkbox-row"><input type="checkbox" id="i-https" name="https" value="1" checked><label for="i-https">Set up HTTPS with a self-signed certificate (recommended)</label></div>
+    <label for="i-dns">Host name(s) this appliance will use</label>
+    <input type="text" id="i-dns" name="dns" placeholder="HV01 (blank: the computer's own name)">
+    <label for="i-ip">IP address this appliance will use (if it connects by address)</label>
+    <input type="text" id="i-ip" name="ip" placeholder="10.0.0.5">
+    <label for="i-allow">Only accept connections from</label>
+    <input type="text" id="i-allow" name="allow_from" value="{{ appliance_ip }}" placeholder="this appliance's address, for example 10.0.0.9">
+    <p class="helptext">The host's firewall rule for port 5986 will accept only this address or network. Blank accepts any address. The names and addresses go into the certificate, and only the ones in it will be accepted: they must match how this appliance connects. These three boxes are used only when HTTPS is ticked.</p>
+    <label for="i-user">Account name on the host</label>
+    <input type="text" id="i-user" name="connect_user" placeholder="hvdash-conn">
+    <div class="form-actions"><button class="btn" type="submit">Download Install-HvDash.ps1</button></div>
+  </form>
+  <form method="get" action="{{ url_for('.installer_script') }}" class="card" autocomplete="off">
+    <input type="hidden" name="mode" value="domain">
+    <h3 style="margin-top:0">A host in a domain</h3>
+    <p class="helptext">For a cluster node, or a domain-joined single host. Create the group and the group-managed service account first (the kit's SETUP.md, sections 1 to 3); WinRM needs an HTTPS listener (section 2).</p>
+    <label for="i-group">Group allowed to connect</label>
+    <input type="text" id="i-group" name="connect_group" placeholder="CORP\HvDash-Collectors">
+    <label for="i-gmsa">Account the endpoint runs as (gMSA)</label>
+    <input type="text" id="i-gmsa" name="gmsa" placeholder="CORP\svc-hvdash-run">
+    <div class="form-actions"><button class="btn" type="submit">Download Install-HvDash.ps1</button></div>
+  </form>
+</div>
+<p class="muted small">Prefer the individual files, or want to read them first? <a href="{{ url_for('.nodekit') }}">Download the whole kit (HvDash-NodeKit.zip)</a>: the module, <code>Install-HvDashNode.ps1</code>, a probe script and the <code>SETUP.md</code> walkthrough. The one-file script contains exactly this kit; run it with <code>-ExtractTo C:\HvDash</code> to unpack it without installing anything.</p>
 {% endblock %}

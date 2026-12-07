@@ -17,8 +17,11 @@ def _rows(cur) -> list:
 
 
 def csv_name(row) -> str:
-    """The short, familiar name of a volume ('VMStorage03'), from its path or its resource name."""
-    return csv_label(row["path"], row["name"])
+    """The short, familiar name of a volume ('VMStorage03'), from its path or its resource name. A standalone host's own
+    disk is named with its host ('SA01 D:'), because every host has a D:."""
+    r = row if isinstance(row, dict) else dict(row)
+    label = csv_label(r.get("path"), r.get("name") or "")
+    return f"{r['owner_name']} {label}" if r.get("backing_type") == "local" and r.get("owner_name") else label
 
 
 # ------------------------------------------------------------------ coverage
@@ -216,7 +219,7 @@ def storage(conn) -> dict:
 def findings(conn) -> dict:
     """What looks wrong on disk, per cluster, with whether the appliance can see enough to say so (see coverage())."""
     out = {"clusters": [], "hidden": [], "orphans": [], "cbt": [], "split": [], "unreadable": []}
-    for c in conn.execute("SELECT cluster_id, name FROM cluster WHERE is_clustered=1 ORDER BY lower(name)").fetchall():
+    for c in conn.execute("SELECT cluster_id, name FROM cluster ORDER BY is_clustered DESC, lower(name)").fetchall():
         ok, why = coverage(conn, c["cluster_id"])
         out["clusters"].append({"cluster_id": c["cluster_id"], "name": c["name"], "complete": ok, "why": why})
     good = {c["cluster_id"] for c in out["clusters"] if c["complete"]}
@@ -225,10 +228,11 @@ def findings(conn) -> dict:
         if r["cluster_id"] in good:
             out["hidden"].append(r)
     for key, view in (("orphans", "v_orphan_vhd"), ("cbt", "v_orphan_cbt")):
-        for r in _rows(conn.execute(f"SELECT o.*, c.cluster_id, c.name AS csv_resource, c.path AS csv_path FROM {view} o JOIN csv c ON c.csv_id=o.csv_id "
+        for r in _rows(conn.execute(f"SELECT o.*, c.cluster_id, c.name AS csv_resource, c.path AS csv_path, c.backing_type, h.name AS owner_name "
+                                    f"FROM {view} o JOIN csv c ON c.csv_id=o.csv_id LEFT JOIN host h ON h.host_id=c.owner_host_id "
                                     "ORDER BY o.file_size_bytes DESC")):
             if r["cluster_id"] in good:
-                r["csv"] = csv_label(r["csv_path"], r["csv_resource"])
+                r["csv"] = csv_name({"path": r["csv_path"], "name": r["csv_resource"], "backing_type": r["backing_type"], "owner_name": r["owner_name"]})
                 out[key].append(r)
     for r in _rows(conn.execute("SELECT s.vm_id, s.name, s.csv_count, v.cluster_id FROM v_vm_split_storage s JOIN vm v ON v.vm_id=s.vm_id "
                                 "WHERE v.removed_at IS NULL ORDER BY lower(s.name)")):

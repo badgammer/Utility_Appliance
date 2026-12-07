@@ -41,19 +41,27 @@ def refresh(w, **over):
 # ------------------------------------------------------------------ rules
 def test_a_healthy_world_has_only_the_planted_findings(world):
     cs = conds(world)
-    assert rules(cs) == ["hidden_chain", "orphan_cbt", "orphan_vhd"]
+    # the cluster's planted findings, and the standalone host's own (an orphan disk and its change-tracking file on D:)
+    assert rules(cs) == ["hidden_chain", "orphan_cbt", "orphan_cbt", "orphan_vhd", "orphan_vhd"]
     assert {c.severity for c in cs} == {"warning", "info"} and all(c.for_s == 2 * 3600 for c in cs)
-    assert next(c for c in cs if c.rule == "orphan_vhd").details["paths"][0].endswith("ghost.vhdx")
+    orphans = {c.label: c for c in cs if c.rule == "orphan_vhd"}
+    assert set(orphans) == {"VMStorage03", "SA01 D:"}                                   # a local disk is named with its host
+    assert orphans["VMStorage03"].details["paths"][0].endswith("ghost.vhdx") and orphans["SA01 D:"].details["paths"][0].endswith("old-test.vhdx")
 
 
 def test_findings_are_withheld_when_a_node_is_not_polled_or_not_yet_inventoried(world):
+    standalone = ["orphan_cbt", "orphan_vhd"]
     world.conn.execute("DELETE FROM node_status WHERE node='HV02'")
-    assert rules(conds(world)) == []                                                  # HV02's VMs are invisible: every disk would look orphaned
+    still = conds(world)
+    assert rules(still) == standalone and {c.label for c in still} == {"SA01 D:"}      # the cluster is withheld (HV02's VMs are invisible, so every
+    #                                                                                     disk would look orphaned); the standalone host is judged on its own
     world.conn.execute("INSERT INTO node_status(node, host_id, reachable, checked) VALUES('HV02','hv02',1,1)")
     world.conn.execute("DELETE FROM collector_stat WHERE node='HV02' AND collector='vm_inventory'")
-    assert rules(conds(world)) == []
+    assert rules(conds(world)) == standalone                                          # polled, but its VM list has not arrived yet
     ok, why = __import__("uapp.plugins.hyperv_dashboard.queries", fromlist=["x"]).coverage(world.conn, hvfix.CLUSTER_ID)
     assert not ok and "waiting for the first VM inventory from HV02" in why
+    world.conn.execute("DELETE FROM node_status WHERE node='SA01'")
+    assert rules(conds(world)) == []                                                  # now nothing can be judged anywhere
 
 
 @pytest.mark.parametrize("free,severity", [(4 * TB, None), (int(0.14 * 10 * TB), "warning"), (int(0.07 * 10 * TB), "critical")])

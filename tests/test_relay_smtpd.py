@@ -149,6 +149,18 @@ def test_a_change_to_the_allowed_networks_applies_to_the_next_message_without_a_
     assert len(rig.items()) == 2
 
 
+def test_a_settings_change_between_MAIL_FROM_and_DATA_refuses_at_DATA_and_queues_nothing(rig):
+    """The settings are read on every command, so a change can land in the middle of one conversation. The message must then be refused at
+    DATA (the last step), never accepted under the old rule."""
+    with rig.client() as c:
+        c.ehlo()
+        assert c.mail("scan@contoso.com")[0] == 250
+        assert c.rcpt("bob@example.org")[0] == 250
+        rig.set(allowed_networks=["10.0.0.0/8"])                      # the operator saves new settings now
+        code, msg = c.data(raw())
+    assert code == 554 and b"Relay access denied" in msg and rig.items() == []
+
+
 def test_refusals_are_counted_always_but_logged_once_per_client_and_reason(rig, caplog):
     rig.set(allowed_networks=[])
     with caplog.at_level(logging.WARNING, logger="smtp-relay"):

@@ -77,7 +77,7 @@ def page(c, path, status=200):
 
 
 GETS = ["/", "/hosts", "/hosts/hv01", "/vms", "/vms/11111111-0000-0000-0000-000000000001", "/storage", "/findings", "/findings/export.csv",
-        "/alerts", "/collectors", "/nodes", "/nodekit.zip", "/search?q=web"]
+        "/alerts", "/collectors", "/nodes", "/nodekit.zip", "/installer.ps1?mode=local", "/search?q=web"]
 
 
 # ------------------------------------------------------------------ access control
@@ -223,7 +223,8 @@ def test_csv_export_and_formula_injection(full):
     r = full.get(BASE + "/findings/export.csv?kind=orphans")
     assert r.mimetype == "text/csv" and "attachment" in r.headers["Content-Disposition"]
     lines = r.data.decode().strip().splitlines()
-    assert lines[0].startswith("volume,path,size_bytes") and "ghost.vhdx" in lines[1] and len(lines) == 2
+    assert lines[0].startswith("volume,path,size_bytes") and "ghost.vhdx" in lines[1] and len(lines) == 3
+    assert lines[2].startswith("SA01 D:,D:\\VMs\\old-test\\old-test.vhdx")                          # largest first; the standalone host's is named with its host
     assert full.get(BASE + "/findings/export.csv?kind=bogus").status_code == 400
     assert web._csv_safe("=cmd|' /C calc'!A0") == "'=cmd|' /C calc'!A0" and web._csv_safe("@x") == "'@x" and web._csv_safe("plain") == "plain" and web._csv_safe(None) == ""
 
@@ -231,12 +232,12 @@ def test_csv_export_and_formula_injection(full):
 # ------------------------------------------------------------------ alerts
 def test_alerts_page_and_acknowledge(full, conn):
     p = page(full, "/alerts")
-    assert "Open (3)" in p and "hidden01" in p and "waiting to send" in p and "not emailed" in p and "Acknowledge" in p
+    assert "Open (5)" in p and "hidden01" in p and "waiting to send" in p and "not emailed" in p and "Acknowledge" in p
     assert "Alerts (1)" in p                                                           # the tab counts warning and critical, not info
     aid = conn.execute("SELECT alert_id FROM alert WHERE rule_key='hidden_chain'").fetchone()[0]
     assert b"Acknowledged." in post(full, f"/alerts/{aid}/ack").data
     p = page(full, "/alerts")
-    assert "acknowledged by admin" in p and p.count("Acknowledge</button>") == 2
+    assert "acknowledged by admin" in p and p.count("Acknowledge</button>") == 4
     assert b"no longer open" in post(full, "/alerts/9999/ack").data
     assert conn.execute("SELECT COUNT(*) FROM audit_log WHERE action='alert.acknowledge' AND actor='admin'").fetchone()[0] == 1
 
@@ -351,3 +352,156 @@ def test_the_live_refresh_script_is_on_the_live_pages_only(full):
         html = page(full, p)
         assert 'id="hv-live"' in html and "X-HV-Live" in html, p
     assert "X-HV-Live" not in page(full, "/findings")
+
+
+# ------------------------------------------------------------------ a single host (not in a cluster)
+@pytest.fixture
+def single_ui(ui, conn):
+    cfg = hvhelp.configure(ui.ctx, nodes=["SA01"], finding_hours=0)
+    rt = hvhelp.runtime(ui.ctx, conn, cfg)
+    assert all(r.ok for r in rt.poll_once())
+    return ui
+
+
+def test_the_storage_page_shows_a_single_hosts_disks(single_ui):
+    p = page(single_ui, "/storage")
+    assert "Volumes" in p and "SA01 C:" in p and "SA01 D:" in p and "Local disk" in p and "system drive" in p
+    assert "2.0 TB" in p and "hv-bar" in p and '<td class="small">Storage Spaces Direct' not in p
+    assert "Physical disks" not in p                                                    # none reported for it in this world
+    assert "behind a hardware RAID controller" in p and "On Storage Spaces Direct, check" not in p
+
+
+def test_the_findings_page_covers_a_single_host_and_does_not_withhold_it(single_ui):
+    p = page(single_ui, "/findings")
+    assert "old-test.vhdx" in p and "SA01 D:" in p and "withheld" not in p
+    assert "folders listed on the Nodes page" in p
+
+
+def test_the_overview_for_a_single_host(single_ui, monkeypatch):
+    monkeypatch.setattr(system, "unit_active", lambda name: True)
+    p = page(single_ui, "/")
+    assert "SA01" in p and "standalone host" in p and re.search(r"1<span[^>]*> / 1</span></div><div class=\"stat-label\">hosts up", p)
+    assert "not in the node list" not in p and "cluster reports" not in p
+
+
+def test_the_nodes_page_shows_what_will_be_searched_and_saves_extra_folders(single_ui):
+    p = page(single_ui, "/nodes")
+    assert "Disk files on a host that is not in a cluster" in p and "<strong>SA01</strong> is searched in:" in p and "D:\\VMs" in p
+    assert re.search(r'<textarea id="f-scan"[^>]*>\s*</textarea>', p)
+    assert b"Saved." in post(single_ui, "/nodes", **form(nodes="SA01", scan_folders="E:\\Hyper-V\n"))\
+        .data and config.load(single_ui.ctx)["scan_folders"] == ["E:\\Hyper-V"]
+    assert "E:\\Hyper-V" in page(single_ui, "/nodes")
+
+
+def test_a_bad_folder_is_refused_and_what_was_typed_is_kept(single_ui):
+    html = post(single_ui, "/nodes", **form(nodes="SA01", scan_folders="D:\\ok\nC:\\Windows\\System32")).data.decode()
+    assert "Folders to search" in html and "operating-system location" in html and "C:\\Windows\\System32" in html
+    assert config.load(single_ui.ctx)["scan_folders"] == []
+
+
+def test_a_host_that_is_not_in_a_cluster_is_never_called_unlisted(single_ui):
+    from uapp.plugins.hyperv_dashboard import queries
+    with db.connect(single_ui.ctx) as c:
+        assert queries.unlisted_hosts(c) == []
+
+
+# ------------------------------------------------------------------ the one-file installer download
+LOCAL_Q = "mode=local&https=1&dns=HV01&ip=10.0.0.5&allow_from=10.0.0.9"
+DOMAIN_Q = "mode=domain&connect_group=CORP%5CHvDash-Collectors&gmsa=CORP%5Csvc-hvdash-run%24"
+
+
+def test_the_installer_downloads_as_a_script_with_the_settings_and_the_kit_inside(ui):
+    from uapp.plugins.hyperv_dashboard import installer as I
+    r = ui.get(f"{BASE}/installer.ps1?{LOCAL_Q}")
+    assert r.status_code == 200 and r.mimetype == "text/plain"
+    assert r.headers["Content-Disposition"] == "attachment; filename=Install-HvDash.ps1"
+    assert r.headers["Cache-Control"] == "no-store" and r.headers["X-Content-Type-Options"] == "nosniff"
+    body = r.data
+    body.decode("ascii")
+    assert b"\n" not in body.replace(b"\r\n", b"") and body.startswith(b"#requires -Version 5.1 -RunAsAdministrator")
+    params, errors = I.parse({"mode": "local", "https": "1", "dns": "HV01", "ip": "10.0.0.5", "allow_from": "10.0.0.9"})
+    assert errors == [] and body == I.build(params, plugin_version="1.1.0")              # exactly what the generator makes, stamped with this plugin's version
+    assert b"DnsName = @('hv01')" in body and b"AllowFrom = '10.0.0.9'" in body
+    assert body.count(b"@'\r\n") == 1
+
+
+def test_the_domain_installer_download(ui):
+    r = ui.get(f"{BASE}/installer.ps1?{DOMAIN_Q}")
+    assert r.status_code == 200 and b"ConnectGroup = 'CORP\\HvDash-Collectors'" in r.data and b"RunAsGmsa = 'CORP\\svc-hvdash-run$'" in r.data
+    assert b"Local = $true" not in r.data
+
+
+def test_the_kit_zip_and_the_installer_carry_the_same_kit(ui):
+    import base64, re
+    from uapp.plugins.hyperv_dashboard import installer as I
+    z = ui.get(BASE + "/nodekit.zip").data
+    assert z == I.kit_zip()
+    script = ui.get(f"{BASE}/installer.ps1?{LOCAL_Q}").data.decode()
+    embedded = base64.b64decode(re.search(r"\$payload = @'\r\n(.*?)\r\n'@", script, re.S).group(1).replace("\r\n", ""))
+    assert embedded == z
+
+
+@pytest.mark.parametrize("query,needle", [
+    ("", "Choose a workgroup host or a domain host"), ("mode=nonsense", "Choose a workgroup host or a domain host"),
+    ("mode=local&https=1&dns=10.0.0.5", "looks like an IP address"), ("mode=local&https=1&allow_from=0.0.0.0/0", "every address"),
+    ("mode=local&https=1&ip=fe80::1%25eth0", "zone suffix"), ("mode=local&connect_user=bad%20name", "Connect account name"),
+    ("mode=domain", "Enter the group allowed to connect"), ("mode=domain&connect_group=NoDomain&gmsa=X%5CY", "DOMAIN\\Group"),
+])
+def test_bad_input_sends_you_back_to_the_form_with_the_reason_and_no_script(ui, query, needle):
+    r = ui.get(f"{BASE}/installer.ps1?{query}")
+    assert r.status_code == 302 and r.headers["Location"].endswith("/nodes#install") and "attachment" not in r.headers.get("Content-Disposition", "")
+    follow = ui.get(f"{BASE}/installer.ps1?{query}", follow_redirects=True)
+    assert follow.status_code == 200 and needle in follow.data.decode()
+
+
+def test_hostile_input_is_never_echoed_unescaped_and_never_produces_a_download(ui):
+    for q in ("mode=local&https=1&dns=%3Cscript%3Ealert(1)%3C/script%3E", "mode=local&connect_user=%27%3B%20calc%20%23",
+              "mode=domain&connect_group=%3Cimg%20src%3Dx%3E%5Cg&gmsa=C%5Cs"):
+        r = ui.get(f"{BASE}/installer.ps1?{q}", follow_redirects=True)
+        html = r.data.decode()
+        assert r.status_code == 200 and "<script>alert(1)</script>" not in html and "<img src=x>" not in html and "Content-Disposition" not in r.headers
+
+
+def nodes_as(ui, host):
+    """The Nodes page as seen when the browser reached the appliance at `host`. (The session cookie belongs to a host name, so sign in under it.)"""
+    base = f"http://{host}"
+    assert ui.post("/login", data={"username": "admin", "password": PW}, base_url=base).status_code == 302
+    r = ui.get(BASE + "/nodes", base_url=base)
+    assert r.status_code == 200, (host, r.status_code)
+    return r.data.decode()
+
+
+def allow_value(html):
+    return re.search(r'name="allow_from" value="([^"]*)"', html).group(1)
+
+
+def test_the_nodes_page_has_both_forms_and_suggests_the_appliances_own_address_as_the_only_allowed_one(ui):
+    p = nodes_as(ui, "10.0.0.9")
+    assert 'id="install"' in p and p.count('action="/p/hyperv-dashboard/installer.ps1"') == 2
+    assert 'name="mode" value="local"' in p and 'name="mode" value="domain"' in p and "Download Install-HvDash.ps1" in p
+    assert allow_value(p) == "10.0.0.9"
+    assert allow_value(nodes_as(ui, "10.0.0.9:8443")) == "10.0.0.9"                      # a port is dropped
+    assert allow_value(nodes_as(ui, "[fd00::9]:8443")) == "fd00::9"
+    for host in ("uapp.corp.example.com", "localhost", "uapp.corp.example.com:8443"):
+        assert allow_value(nodes_as(ui, host)) == "", host                              # a name is not an address: leave it blank for the operator to fill in
+    assert "HvDash-NodeKit.zip" in p and "-ExtractTo" in p
+
+
+def test_the_prefilled_address_is_what_the_download_then_contains(ui):
+    suggested = allow_value(nodes_as(ui, "10.0.0.9"))
+    r = ui.get(f"{BASE}/installer.ps1?mode=local&https=1&allow_from={suggested}")
+    assert b"AllowFrom = '10.0.0.9'" in r.data and b"only accepts 10.0.0.9" in r.data
+
+
+def test_a_download_is_recorded_and_does_not_depend_on_the_database(ui, conn):
+    assert ui.get(f"{BASE}/installer.ps1?{LOCAL_Q}").status_code == 200 and ui.get(f"{BASE}/installer.ps1?{DOMAIN_Q}").status_code == 200
+    rows = [(r["actor"], r["action"], r["target"]) for r in conn.execute("SELECT actor, action, target FROM audit_log WHERE action='installer.download' ORDER BY audit_id")]
+    assert rows == [("admin", "installer.download", "local https"), ("admin", "installer.download", "domain")]
+    conn.close()
+    path = db.db_path(ui.ctx)
+    for ext in ("", "-wal", "-shm"):
+        if os.path.exists(path + ext):
+            os.unlink(path + ext)
+    open(path, "wb").write(b"junk" * 100)
+    r = ui.get(f"{BASE}/installer.ps1?{LOCAL_Q}")
+    assert r.status_code == 200 and r.data.startswith(b"#requires")                       # the page needs the database; getting the script does not

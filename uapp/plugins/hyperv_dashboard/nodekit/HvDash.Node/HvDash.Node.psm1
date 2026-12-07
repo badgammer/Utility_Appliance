@@ -39,6 +39,51 @@ function Out-HvDashResult {
     return $Envelope
 }
 
+# What the folder scan may be pointed at. These strings are kept identical to the appliance's own rules
+# (uapp/plugins/hyperv_dashboard/model.py); a test compares them. The endpoint must not be usable to browse the operating system.
+$script:FolderFormPattern  = '^[A-Za-z]:\\(?:[^\\/:*?"<>|\r\n]+(?:\\[^\\/:*?"<>|\r\n]+)*\\?)?$'
+$script:FolderDenyPatterns = @(
+    '^[A-Za-z]:\\(?:Windows|Program Files|Program Files \(x86\)|\$Recycle\.Bin|System Volume Information|Recovery|PerfLogs|Documents and Settings|Boot|Config\.Msi|MSOCache)(?:\\|$)',
+    '^[A-Za-z]:\\Users(?:$|\\(?!Public(?:\\|$)))',
+    '^[A-Za-z]:\\ProgramData(?:$|\\(?!Microsoft\\Windows\\Hyper-V(?:\\|$)))'
+)
+
+function Test-HvDashScanFolder {
+    # Returns $null if the folder may be scanned, otherwise the reason it may not.
+    param([string]$Path)
+    if ([string]::IsNullOrEmpty($Path) -or $Path.Length -gt 260) { return 'The path is empty or too long.' }
+    if ($Path -notmatch $script:FolderFormPattern) { return 'Not a folder on a local drive (for example D:\VMs).' }
+    if ($Path -match '\.\.') { return 'Path traversal is not allowed.' }
+    foreach ($deny in $script:FolderDenyPatterns) {
+        if ($Path -match $deny) { return 'That is an operating-system location.' }
+    }
+    if ($Path -match '^[A-Za-z]:\\$' -and $Path.Substring(0, 2) -ieq $env:SystemDrive) {
+        return 'The whole system drive is not allowed; name the folder that holds the VMs.'
+    }
+    return $null
+}
+
+function ConvertTo-PhysicalDiskRow {
+    param($Disk, [string]$NodeName)
+    $rc = $Disk | Get-StorageReliabilityCounter -ErrorAction SilentlyContinue
+    [pscustomobject]@{
+        disk_id       = $Disk.UniqueId
+        node_name     = $NodeName
+        friendly_name = $Disk.FriendlyName
+        serial        = $Disk.SerialNumber
+        media_type    = [string]$Disk.MediaType
+        bus_type      = [string]$Disk.BusType
+        usage         = [string]$Disk.Usage
+        size_bytes    = [int64]$Disk.Size
+        health        = [string]$Disk.HealthStatus
+        operational   = ([string[]]$Disk.OperationalStatus) -join ','
+        wear_pct      = if ($rc) { $rc.Wear } else { $null }
+        temperature_c = if ($rc) { $rc.Temperature } else { $null }
+        read_errors   = if ($rc) { $rc.ReadErrorsTotal } else { $null }
+        write_errors  = if ($rc) { $rc.WriteErrorsTotal } else { $null }
+    }
+}
+
 function Get-OptionalClusterNode {
     # Returns $null on a standalone host instead of throwing.
     try { Get-ClusterNode -Name $env:COMPUTERNAME -ErrorAction Stop } catch { $null }
@@ -198,23 +243,14 @@ function Get-HvDashStorageHealth {
     $pdisks = @()
     foreach ($sn in @(Get-StorageNode -ErrorAction SilentlyContinue)) {
         foreach ($pd in @(Get-PhysicalDisk -StorageNode $sn -PhysicallyConnected -ErrorAction SilentlyContinue)) {
-            $rc = $pd | Get-StorageReliabilityCounter -ErrorAction SilentlyContinue
-            $pdisks += [pscustomobject]@{
-                disk_id       = $pd.UniqueId
-                node_name     = ($sn.Name -split '\.')[0]
-                friendly_name = $pd.FriendlyName
-                serial        = $pd.SerialNumber
-                media_type    = [string]$pd.MediaType
-                bus_type      = [string]$pd.BusType
-                usage         = [string]$pd.Usage
-                size_bytes    = [int64]$pd.Size
-                health        = [string]$pd.HealthStatus
-                operational   = ([string[]]$pd.OperationalStatus) -join ','
-                wear_pct      = if ($rc) { $rc.Wear } else { $null }
-                temperature_c = if ($rc) { $rc.Temperature } else { $null }
-                read_errors   = if ($rc) { $rc.ReadErrorsTotal } else { $null }
-                write_errors  = if ($rc) { $rc.WriteErrorsTotal } else { $null }
-            }
+            $pdisks += ConvertTo-PhysicalDiskRow $pd (($sn.Name -split '\.')[0])
+        }
+    }
+    # A host that is not in a cluster has no storage nodes to ask: its own disks are what Get-PhysicalDisk lists. (Never done on a
+    # clustered node: a partial answer there would make the appliance forget the other nodes' disks.)
+    if ($pdisks.Count -eq 0 -and -not (Get-OptionalClusterNode)) {
+        foreach ($pd in @(Get-PhysicalDisk -ErrorAction SilentlyContinue)) {
+            $pdisks += ConvertTo-PhysicalDiskRow $pd $env:COMPUTERNAME
         }
     }
     $jobs = @(Get-StorageJob -ErrorAction SilentlyContinue | ForEach-Object {
@@ -326,26 +362,54 @@ function Get-HvDashHostInfo {
     Out-HvDashResult (New-Envelope 'host_info' $data $t0) $Json.IsPresent
 }
 
+function Get-HvDashLocalVolumes {
+    <# The fixed local disks of THIS host that have a drive letter: size and free space. On a host that is not in a cluster these are
+       its storage, so the appliance watches them like cluster volumes. (A disk mounted only in a folder has no letter and is not
+       listed; a cluster's shared volumes come from Get-HvDashClusterState.) #>
+    [CmdletBinding()] param([switch]$Json)
+    $t0  = Get-Date
+    $sys = $env:SystemDrive
+    $vols = @(Get-CimInstance -ClassName Win32_LogicalDisk -Filter 'DriveType=3' -ErrorAction SilentlyContinue | ForEach-Object {
+        [pscustomobject]@{
+            volume_id  = [string]$_.DeviceID
+            name       = [string]$_.DeviceID
+            path       = [string]$_.DeviceID
+            label      = [string]$_.VolumeName
+            fs_type    = [string]$_.FileSystem
+            size_bytes = if ($null -ne $_.Size) { [int64]$_.Size } else { $null }
+            free_bytes = if ($null -ne $_.FreeSpace) { [int64]$_.FreeSpace } else { $null }
+            is_system  = [int]([string]$_.DeviceID -ieq $sys)
+        }
+    })
+    Out-HvDashResult (New-Envelope 'host_volumes' $vols $t0) $Json.IsPresent
+}
+
 function Get-HvDashVhdScan {
     <#
-      Enumerates VM disk/CBT files under CSV roots and reads VHD metadata.
-      Run on the node that OWNS the CSV so file enumeration stays local.
-      -CsvPath is validated so the JEA endpoint cannot be used to browse arbitrary folders:
-      it must be C:\ClusterStorage\<volume> or a bare drive root (standalone hosts), with no '..'.
+      Enumerates VM disk / change-tracking files and reads VHD metadata. Two ways to call it:
+        -CsvPath  a cluster shared volume root, C:\ClusterStorage\<volume>. Run on the node that OWNS the volume.
+        -Folder   folders on a host that is NOT in a cluster (where its VMs live). Each must pass Test-HvDashScanFolder: a folder on
+                  a local drive, not an operating-system location, and never the whole system drive.
+      Both are validated so the JEA endpoint cannot be used to browse arbitrary folders. Only files with disk / tracking extensions
+      are reported, and nothing is read from them but the VHD header.
     #>
-    [CmdletBinding()]
+    [CmdletBinding(DefaultParameterSetName = 'Csv')]
     param(
-        [Parameter(Mandatory)]
-        [ValidatePattern('^(?:[A-Za-z]:\\ClusterStorage\\[^\\]+|[A-Za-z]:\\)$')]
+        [Parameter(Mandatory, ParameterSetName = 'Csv')]
+        [ValidatePattern('^[A-Za-z]:\\ClusterStorage\\[^\\]+$')]
         [ValidateScript({ if ($_ -match '\.\.') { throw "Path traversal is not allowed: $_" } else { $true } })]
         [string[]]$CsvPath,
+        [Parameter(Mandatory, ParameterSetName = 'Folder')]
+        [ValidateScript({ $why = Test-HvDashScanFolder $_; if ($why) { throw "$why ($_)" } else { $true } })]
+        [string[]]$Folder,
         [switch]$Json
     )
     $t0 = Get-Date
     $diskExt  = '.vhd','.vhdx','.avhd','.avhdx'
     $otherExt = '.rct','.mrt','.vmrs','.vmgs'
     $files = New-Object System.Collections.Generic.List[object]
-    foreach ($root in $CsvPath) {
+    $roots = if ($PSCmdlet.ParameterSetName -eq 'Folder') { $Folder } else { $CsvPath }
+    foreach ($root in $roots) {
         if (-not (Test-Path -LiteralPath $root)) { continue }
         Get-ChildItem -LiteralPath $root -Recurse -Force -File -ErrorAction SilentlyContinue |
             Where-Object { $diskExt -contains $_.Extension.ToLower() -or $otherExt -contains $_.Extension.ToLower() } |
@@ -387,4 +451,4 @@ function Get-HvDashVhdScan {
 
 Export-ModuleMember -Function Get-HvDashHostState, Get-HvDashVmState, Get-HvDashClusterState,
                               Get-HvDashStorageHealth, Get-HvDashVmInventory, Get-HvDashHostInfo,
-                              Get-HvDashVhdScan
+                              Get-HvDashLocalVolumes, Get-HvDashVhdScan

@@ -1,6 +1,6 @@
 # Hyper-V Dashboard (`hyperv-dashboard`)
 
-A read-only dashboard for Hyper-V hosts, failover clusters and Storage Spaces Direct. It shows what Windows Admin Center
+A read-only dashboard for Hyper-V hosts, failover clusters, Storage Spaces Direct, and **single hosts in a workgroup**. It shows what Windows Admin Center
 shows for hosts and VMs without the wait, and it adds the disk problems that are easy to miss: orphaned VHD files and the
 differencing disks a failed backup leaves behind. It is customer-specific by design: one appliance per customer, nothing
 shared, no MSP console.
@@ -53,8 +53,9 @@ remoting client, and starts the collector service). Then follow "Setting it up" 
 | `cluster_state` | one node per cluster | 15 s | cluster, node states, VM group states, CSVs (space, owner, redirected I/O) |
 | `storage_health` | one node per cluster | 5 min | pools, virtual disks, physical disks, repair jobs |
 | `host_info` | every node | 1 h | hardware, OS, network adapters |
+| `host_volumes` | every node **not in a cluster** | 5 min | the host's own fixed disks: size and free space (a single host's storage) |
 | `vm_inventory` | every node | 1 h | each VM's disks, adapters, checkpoint count, config path |
-| `vhd_scan` | the node that owns each volume | 1 h | every VHD/VHDX/AVHDX and change-tracking file, with its parent link |
+| `vhd_scan` | the node that owns each cluster volume; on a host not in a cluster, that host, for the folders its VMs live in | 1 h | every VHD/VHDX/AVHDX and change-tracking file, with its parent link |
 
 - **Each node has two sessions.** The live polls (host, VM, cluster) use one; the long ones (storage, inventory, VHD scan) use the
   other. A runspace runs one command at a time, so a five-minute scan on the live session would freeze the live numbers.
@@ -67,9 +68,12 @@ remoting client, and starts the collector service). Then follow "Setting it up" 
 
 ## Setting it up
 
-1. **On the nodes.** Download the node kit from the Nodes page and follow its `SETUP.md`: create the connect account and group,
-   the run-as gMSA, make sure WinRM has an HTTPS listener, and run `Install-HvDashNode.ps1` on each host (use `-WhatIf` first).
+1. **On the nodes.** Download the node kit from the Nodes page and follow its `SETUP.md`. For hosts in a domain: create the connect account
+   and group and the run-as gMSA, make sure WinRM has an HTTPS listener, and run `Install-HvDashNode.ps1` on each host (use `-WhatIf` first). For a
+   **single host in a workgroup**: one command, `Install-HvDashNode.ps1 -Local -ConfigureHttps ...` (see "A single host" below).
    Start with one lab host or one node of a cluster. Registering the endpoint restarts WinRM briefly.
+   **The appliance can write the command for you:** Hyper-V, Nodes, "Install on a host" generates **one script**, `Install-HvDash.ps1`, with the kit inside it and
+   your settings filled in (see "The one-file installer" below). Copy it to the host and run it.
 2. **On the appliance.** Hyper-V, Nodes: list **every** host by its own computer name, enter the connect account
    (`CORP\svc-hvdash-conn`) and password, save. If the WinRM certificates come from your own CA, paste its certificate so they can
    be checked (certificate checking is on by default).
@@ -81,6 +85,54 @@ remoting client, and starts the collector service). Then follow "Setting it up" 
    `poll` runs every collector once, one call at a time, and prints the round-trip time of each and what failed and why.
    Run it before trusting the live view.
 4. Choose which emails you want on the Notifications page (listed below).
+
+## The one-file installer
+
+**Hyper-V, Nodes, Install on a host** downloads `Install-HvDash.ps1`: a single PowerShell script that carries the whole node kit inside it (as a compressed block of text),
+unpacks it to a temporary folder, and runs `Install-HvDashNode.ps1` with the settings you chose on the page. One file to copy, nothing to unzip, nothing to remember.
+
+- **Two forms.** *A single host in a workgroup*: whether to set up HTTPS, the host name(s) and IP address the appliance will use (they go into the certificate), which address the
+  host's firewall should accept (it suggests the address you reached the appliance at, when that is an IP address), and the local account name. *A host in a domain*: the connect group
+  and the run-as gMSA. Settings are checked before a script is produced; a bad value sends you back to the form with the reason.
+- **Run it** in an elevated PowerShell prompt on the host: `.\Install-HvDash.ps1 -WhatIf` first (it changes nothing), then `.\Install-HvDash.ps1`. Extra switches: `-ExtractTo <folder>` unpacks the kit and stops,
+  and, for a workgroup host, `-Elevate` and `-EnablePSRemoting`. If Windows refuses it because it came from the Internet, `Unblock-File` it or start it with `powershell -ExecutionPolicy Bypass -File`.
+- **It always matches the appliance.** The kit is generated from the files shipped in this plugin, so the script, the collectors and the plugin are the same version. After you update the
+  appliance, download a new script. The header of the file names the plugin and module versions and the kit's SHA-256.
+- **It checks itself.** A script copied through a remote console is easily cut short or altered. The script carries the kit's SHA-256 and refuses to run if the bytes do not match, with a message to
+  download it again and copy it as a file rather than pasting its text.
+- **It contains no secret.** No password, no token, no address of the appliance beyond what you typed. If it has to create the local account, the *installer on the host* asks for that account's password.
+- **What a form value can do.** Everything typed is validated against a strict pattern before it is written (names, addresses and account names cannot contain a quote, a `#`, a line break, a `$` or any
+  character that could end a string or a comment), and then written only inside a single-quoted string. A value is never evaluated as code. Downloads are recorded in the plugin's audit log.
+- **Prefer the plain files?** The same page links the whole kit as `HvDash-NodeKit.zip`; the script contains exactly that zip.
+
+## A single host (not in a cluster, usually a workgroup)
+
+One Hyper-V host on its own works, with the same node kit and the same pages. The differences:
+
+**Setup needs no Active Directory.** `Install-HvDashNode.ps1 -Local` creates a local group (`HvDash-Collectors`) and a local user (`hvdash-conn`),
+registers the endpoint so only that group can open it, and runs the endpoint as a temporary virtual account that belongs **only** to *Hyper-V Administrators*
+(a virtual account with no groups would be a full local administrator, which a read-only collector does not need). With `-ConfigureHttps` it also creates a
+self-signed certificate, an HTTPS listener and a firewall rule, and prints the certificate. You paste that certificate into the Nodes page under "CA certificate to
+trust", so the connection is encrypted **and checked**, with no certificate authority involved. `-DnsName` and `-IPAddress` must match how the appliance connects:
+a certificate is only accepted for the names and addresses inside it.
+
+**The host's disks are the volumes.** There are no cluster shared volumes, so the host's own fixed disks (those with a drive letter) are stored as volumes
+(`HV01 C:`, `HV01 D:`), with free space, a 7-day trend and the same low-space alerts. They are named with the host because every host has a `D:`.
+
+**Disk files are searched in the folders the VMs live in.** A cluster volume is searched from its root. A whole drive must not be, so for a host not in a
+cluster the appliance works out the folders from what the host reports about its VMs (for the layout Hyper-V Manager makes, `<root>\<VM name>\Virtual Hard
+Disks`, that is `<root>`, one level above all the VM folders, which is where a deleted VM's leftover disk is found), and you can add folders on the Nodes page. The
+Nodes page shows exactly what is searched. The same rule is enforced on the host: **the operating-system folders (Windows, Program Files, other users' profiles, most of
+ProgramData) and the whole system drive are refused**, so the endpoint cannot be used to browse the system. Findings for the host (orphaned files, leftover
+checkpoint chains) then work as they do for a cluster, and are judged as soon as that one host has been polled and inventoried.
+
+**Physical-disk health** appears when Windows can see the disks. Behind a hardware RAID controller it usually cannot, and Windows reports the controller's virtual
+disk as healthy whatever the drives are doing: use the controller's own tools for drive health.
+
+**Sign-in is NTLM with the local account.** Enter `hvdash-conn` (or `HOSTNAME\hvdash-conn`) as the connect account. There is no domain to fall back on.
+
+**If storage information is empty** the virtual account may need more than *Hyper-V Administrators*. Re-run the installer with `-Elevate`, which adds *Administrators* to it;
+the endpoint still exposes only the read-only functions. This is also the quickest way to answer the "rights for the run-as account" question below for your hardware.
 
 ### Why list every node
 
@@ -105,7 +157,7 @@ digest. Acknowledging marks it seen and silences nothing.
 | A host stopped answering | critical | 90 s (adjustable) | `hyperv-dashboard.node_unreachable` |
 | The cluster reports a node Down / Isolated; or a volume offline; or redirected I/O | critical / critical / warning | 60 s / 60 s / 10 min | `.cluster_problem` |
 | A node is Paused (maintenance) | info | | shown only |
-| A volume under 15% free (warning) or 8% (critical) | | 5 min | `.capacity` |
+| A volume under 15% free (warning) or 8% (critical), including a single host's own disks (its system drive too) | | 5 min | `.capacity` |
 | A pool, virtual disk or physical disk not Healthy; SSD wear over 90% | warning or critical | 2 min / 1 h | `.storage_health` |
 | A VM in a Critical state (critical, 2 min); a clustered VM the cluster reports Failed (critical) or PartialOnline (warning), 5 min | | | `.vm_problem` |
 | A collector keeps failing on a reachable host (3 in a row, nothing good for 5 min) | warning | | `.collector_failing` |
@@ -171,6 +223,25 @@ contains no command that changes anything).
   `configuration_name` behaviour, and that the output arrives as a single string. The code uses the documented `pypsrp` interface
   and the stand-in has the same shape, but only a real connection proves it.
 - Kerberos sign-in. It is selectable but needs the appliance configured for your realm; NTLM is the tested path.
+
+**For the one-file installer, specifically.** The generation is tested: the file is plain ASCII with Windows line endings and no byte-order mark (Windows PowerShell 5.1 misreads anything else in a script), the kit
+inside it is byte-for-byte the kit the zip download serves, the hash in the file matches, every parameter it passes exists in the right parameter set of the real `Install-HvDashNode.ps1`, `-WhatIf` is handed on to it, and
+hostile input in every field is refused (and, were validation bypassed, the writer still refuses or quotes it). **Not tested, because there is no PowerShell where this was built:** that Windows PowerShell 5.1 actually runs the
+script: the here-string of about 26 KB (about 330 lines of text, 30 KB for the whole script), `Get-FileHash`, unpacking with `System.IO.Compression.ZipFile`, and the splatted call. Run it with `-WhatIf` on a lab host first.
+
+**For the single-host / workgroup path, specifically.** The appliance side is tested: local-volume ingest, folder suggestion and scheduling, the folder rule (in Python,
+and the PowerShell copy of it is checked character for character against it), upgrading an existing database, a single listed host run end to end through the real collector
+process, and the certificate behavior (a self-signed certificate pasted as the trusted CA is accepted for the names and addresses inside it and refused otherwise, checked
+with a real TLS server on Python 3.12). **Not tested, because it needs a Windows host:**
+
+- `Install-HvDashNode.ps1 -Local` itself: creating the local user and group, registering the endpoint with a local group as the allowed principal (the installer prints
+  who can open it and warns if the group is missing, because I could not confirm the group is granted access automatically), the virtual account being limited to the
+  groups named, `New-SelfSignedCertificate` with a combined DNS and IP subject alternative name (the syntax is from Microsoft's and community documentation), creating the
+  HTTPS listener with the certificate's name as its hostname, and the firewall rule.
+- NTLM sign-in with a **local** account from the Linux client, in either `hvdash-conn` or `HOSTNAME\hvdash-conn` form.
+- Whether `Win32_LogicalDisk` and `Get-PhysicalDisk` return what is expected from inside a virtual account that is only in *Hyper-V Administrators*.
+- A newer Python (3.13 or later) tightens certificate checking and may reject a self-signed certificate that 3.12 accepts. The appliance's Rocky Linux 10 ships 3.12; if
+  you hit a certificate error on another system, unticking "Check the node's TLS certificate" is the fallback.
 - How long each call really takes on your hardware. **Run `poll` and read the timings.** If `host_state` or `vm_state` takes more than
   about half of its interval, lengthen the interval (the Collectors page flags it). The 5-second tier in the original design was
   conditional on exactly this; the default here is 10 seconds.
@@ -189,5 +260,8 @@ contains no command that changes anything).
 | "answer says it came from ..." | The node list holds an alias. List the host by its own name. |
 | Storage is empty and Collectors shows `storage_health` failing "the run-as account probably lacks the rights" | See "Rights for the run-as account". |
 | A VM is missing | Its host is not in the node list. |
+| Workgroup host: "rejected the sign-in" | Try the other form of the account name (`hvdash-conn` or `HOSTNAME\hvdash-conn`); check the password; check the installer's "Who may open the endpoint" line names the local group. |
+| Workgroup host: "certificate ... is not trusted" or a name mismatch | The certificate was not pasted, or the host is listed by a name or address that is not in it. Re-run the installer with `-ConfigureHttps -DnsName <name> -IPAddress <address>` (an existing listener is left alone: remove it first), and paste the new certificate. |
+| A single host shows no Findings | The Nodes page says which folders are searched: if it says "nothing yet", the first VM inventory has not arrived; if your VMs are somewhere the guess misses, add the folder there. |
 | "Findings are withheld" | Some node of the cluster is not listed or has not delivered its first VM inventory yet (about a minute). |
 | Numbers look stale | Collectors page: a collector failing, or one slower than its interval. |

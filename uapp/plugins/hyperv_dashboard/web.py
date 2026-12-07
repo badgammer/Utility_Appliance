@@ -2,21 +2,19 @@
 import contextlib
 import csv
 import io
-import os
+import ipaddress
 import time
-import zipfile
 
 from flask import Blueprint, Response, abort, flash, redirect, render_template, request, url_for
 
 from uapp.core import plugin_manager, system
 from uapp.core.web.security import check_csrf, current_user, login_required
-from uapp.plugins.hyperv_dashboard import alerts, charts, config, fmt, history, queries, transport
+from uapp.plugins.hyperv_dashboard import alerts, charts, config, fmt, history, installer, localscan, queries, transport
 from uapp.plugins.hyperv_dashboard import db as hvdb
 from uapp.plugins.hyperv_dashboard.model import COLLECTORS
 
 PLUGIN_ID = "hyperv-dashboard"
 bp = Blueprint("hyperv_dashboard", __name__, template_folder="templates")
-KIT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "nodekit")
 RANGES = {"6h": 6, "24h": 24, "7d": 168, "30d": 720}
 
 for _name, _fn in (("hv_bytes", fmt.bytes_), ("hv_mb", fmt.mb), ("hv_pct", fmt.pct), ("hv_dur", fmt.duration), ("hv_ago", fmt.ago),
@@ -253,8 +251,10 @@ def nodes_page():
             return redirect(url_for(".nodes_page"))
     shown = form_vals or cfg
     with _db() as conn:
+        singles = [(h["name"], localscan.suggest(conn, h["host_id"])) for h in queries.hosts(conn) if not h["is_clustered"]]
         return render_template("hyperv_dashboard/nodes.html", cfg=shown, limits=config.LIMITS, auths=config.AUTHS, has_password=bool(cfg["password"]),
-                               nodes=queries.nodes(conn, cfg["nodes"]), unlisted=queries.unlisted_hosts(conn), problem=config.ready(cfg))
+                               nodes=queries.nodes(conn, cfg["nodes"]), unlisted=queries.unlisted_hosts(conn), problem=config.ready(cfg),
+                               single_hosts=[(n, f) for n, f in singles], max_folders=config.MAX_SCAN_FOLDERS, appliance_ip=appliance_address())
 
 
 @bp.route("/nodes/test", methods=["POST"])
@@ -283,21 +283,49 @@ def node_test():
 @bp.route("/nodekit.zip")
 @login_required
 def nodekit():
-    """The node kit (module, installer, probe, setup notes) as one download. Built from the files shipped in the plugin."""
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-        for root, dirs, files in os.walk(KIT_DIR):
-            dirs.sort()
-            for name in sorted(files):
-                full = os.path.join(root, name)
-                with open(full, "rb") as f:
-                    data = f.read()
-                if name.endswith((".ps1", ".psm1", ".psd1", ".psrc", ".md")):
-                    data = data.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")          # Windows line endings for Windows files
-                info = zipfile.ZipInfo("HvDash-NodeKit/" + os.path.relpath(full, KIT_DIR).replace(os.sep, "/"), date_time=(2026, 1, 1, 0, 0, 0))
-                info.compress_type = zipfile.ZIP_DEFLATED
-                z.writestr(info, data)
-    return Response(buf.getvalue(), mimetype="application/zip", headers={"Content-Disposition": "attachment; filename=HvDash-NodeKit.zip"})
+    """The node kit (module, installer, probe, setup notes) as one download. The same bytes the one-file installer carries."""
+    return Response(installer.kit_zip(), mimetype="application/zip", headers={"Content-Disposition": "attachment; filename=HvDash-NodeKit.zip"})
+
+
+def appliance_address() -> str:
+    """The address the browser used to reach this appliance, if it is an IP address (so the install form can suggest it as the only
+    address the host's firewall should accept). A name, or anything unusual, gives ''. The operator sees and can change it."""
+    host = (request.host or "").strip()
+    if host.startswith("["):
+        host = host[1:].split("]", 1)[0]
+    elif host.count(":") == 1:
+        host = host.split(":", 1)[0]
+    try:
+        return str(ipaddress.ip_address(host))
+    except ValueError:
+        return ""
+
+
+@bp.route("/installer.ps1")
+@login_required
+def installer_script():
+    """A one-file installer for a host, with the kit inside it and the form's settings filled in. Contains no secret."""
+    params, errors = installer.parse(request.args)
+    if errors:
+        for e in errors:
+            flash(e, "error")
+        return redirect(url_for(".nodes_page") + "#install")
+    data = installer.build(params, plugin_version=_plugin_version())
+    try:
+        with _db() as conn:
+            hvdb.audit(conn, current_user() or "", "installer.download", params.mode + (" https" if params.mode == "local" and params.https else ""),
+                       True, request.remote_addr or "")
+    except hvdb.HvError:
+        pass                                                      # the download does not depend on the database being healthy
+    return Response(data, mimetype="text/plain", headers={
+        "Content-Disposition": f"attachment; filename={installer.FILENAME}", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+
+
+def _plugin_version() -> str:
+    try:
+        return plugin_manager.get(PLUGIN_ID).version
+    except plugin_manager.PluginError:
+        return ""
 
 
 # ------------------------------------------------------------------ search

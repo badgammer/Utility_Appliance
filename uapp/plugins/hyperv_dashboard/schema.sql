@@ -10,7 +10,10 @@
 --   vhd_file / vm_disk foreign keys now cascade / set null so a rescan can replace rows.
 --   node_status, collector_stat, alert_condition   added: reachability, collector timing, and the "has this
 --                      been true long enough" clock for alert rules.
+--   csv                + is_system, and backing_type 'local': a standalone host's own disks are stored as volumes too, so the
+--                      same space alerts, VHD scan and findings work for a host with no cluster.
 -- The DDL is idempotent (IF NOT EXISTS; views are dropped and recreated). PRAGMAs are set by db.connect().
+-- Version 2 added csv.is_system: db.connect() adds it to a version-1 database (CREATE TABLE IF NOT EXISTS cannot).
 
 -- ---------------------------------------------------------------- housekeeping
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
@@ -129,8 +132,9 @@ CREATE TABLE IF NOT EXISTS csv (
   size_bytes        INTEGER,
   free_bytes        INTEGER,
   fs_type           TEXT,
-  backing_type      TEXT,
+  backing_type      TEXT,                       -- s2d | san | local (a standalone host's own disk)
   virtual_disk_id   TEXT,
+  is_system         INTEGER NOT NULL DEFAULT 0, -- local volumes only: the operating-system drive
   last_seen         INTEGER NOT NULL
 );
 
@@ -339,15 +343,17 @@ LEFT JOIN csv c
   ON c.path IS NOT NULL
  AND lower(substr(d.path, 1, length(c.path) + 1)) = lower(c.path) || '\';
 
--- VMs whose config + disks span more than one CSV.
+-- VMs whose config + disks span more than one CSV (cluster volumes only).
 DROP VIEW IF EXISTS v_vm_split_storage;
 CREATE VIEW v_vm_split_storage AS
 WITH locs AS (
-  SELECT vm_id, csv_id FROM v_vm_disk_csv WHERE csv_id IS NOT NULL
+  -- A standalone host's local disks do not count: a VM with its configuration on C: and its disks on D: is ordinary there.
+  SELECT vm_id, csv_id FROM v_vm_disk_csv
+  WHERE csv_id IS NOT NULL AND csv_id NOT IN (SELECT csv_id FROM csv WHERE backing_type = 'local')
   UNION
   SELECT v.vm_id, c.csv_id
   FROM vm v JOIN csv c
-    ON v.config_path IS NOT NULL AND c.path IS NOT NULL
+    ON v.config_path IS NOT NULL AND c.path IS NOT NULL AND IFNULL(c.backing_type, '') <> 'local'
    AND lower(substr(v.config_path, 1, length(c.path) + 1)) = lower(c.path) || '\'
 )
 SELECT l.vm_id, v.name, COUNT(DISTINCT l.csv_id) AS csv_count

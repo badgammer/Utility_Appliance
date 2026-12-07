@@ -139,3 +139,27 @@ def test_a_database_it_cannot_open_is_a_clear_exit_not_a_crash_loop(hv_ctx):
     finally:
         d.kill()
     assert code == 1 and "Cannot open the dashboard database" in d.proc.stdout.read()
+
+
+def test_a_single_listed_host_is_polled_its_disks_scanned_and_its_findings_recorded(hv_ctx, monkeypatch, tmp_path, daemon):
+    """The case of one Hyper-V host on its own: nothing in the cluster tables, no cluster volumes. The collector must still learn the host's
+    disks, work out where its VMs live, scan that folder, and surface the orphan it finds."""
+    hvhelp.world(monkeypatch, tmp_path)
+    hvhelp.configure(hv_ctx, nodes=["SA01"], fast_interval=5)
+    d = daemon()
+    c = conn_of(hv_ctx)
+
+    def scanned():
+        if d.proc.poll() is not None:
+            raise AssertionError("exited early:\n" + d.proc.stdout.read())
+        return c.execute("SELECT COUNT(*) FROM vhd_file").fetchone()[0] == 3
+    until(scanned, 120, "the host's VM folder to be scanned")
+    assert [(v["label"], v["backing_type"]) for v in queries.csvs(c)] == [("SA01 C:", "local"), ("SA01 D:", "local")]
+    f = queries.findings(c)
+    assert [(x["name"], x["complete"]) for x in f["clusters"]] == [("SA01", True)]
+    assert [r["path"] for r in f["orphans"]] == [r"D:\VMs\old-test\old-test.vhdx"]
+    hb = until(lambda: (lambda h: h if h and h["ok"] >= 8 else None)(db.read_heartbeat(c)), 20, "heartbeat")
+    assert hb["failed"] == 0 and hb["nodes"] == 1 and hb["problem"] == ""
+    code, output = d.stop()
+    assert code == 0 and "Traceback" not in output
+    c.close()

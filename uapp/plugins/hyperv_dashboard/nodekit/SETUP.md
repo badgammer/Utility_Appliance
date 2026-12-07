@@ -4,7 +4,125 @@ This installs a small, read-only collector on each Hyper-V host and exposes it t
 endpoint (JEA). The Utility Appliance's Hyper-V Dashboard plugin signs in to that endpoint and asks it fixed questions.
 Nothing on the host can be changed through it.
 
-Examples use the domain CORP; replace as needed. Use a lab host or one node of a cluster first.
+**Which section do I follow?**
+
+| Your host | Follow |
+|---|---|
+| A **single host in a workgroup** (no domain, no domain controller) | [Single host in a workgroup](#single-host-in-a-workgroup) below. No Active Directory, no gMSA, no cluster steps. |
+| Hosts **in a domain** (a cluster, or standalone hosts that are domain-joined) | Sections 1 to 6 below. |
+
+Examples in the domain sections use the domain CORP; replace as needed. Use a lab host or one node of a cluster first.
+
+---
+
+## Single host in a workgroup
+
+Everything is done on the host, in an elevated PowerShell prompt, plus a few fields on the appliance. There is nothing to create in
+Active Directory because there is no Active Directory: the installer makes a local group and a local user instead, and runs the
+endpoint as a temporary account that belongs only to the *Hyper-V Administrators* group (not a full administrator).
+
+What it creates on the host:
+
+| What | Purpose | Rights |
+|---|---|---|
+| Local user `hvdash-conn` | The account the appliance signs in with. | None. It is only in the group below. |
+| Local group `HvDash-Collectors` | The only principal allowed to open the endpoint. | None of its own. |
+| A virtual account (per session, automatic) | What the endpoint runs as. | Member of *Hyper-V Administrators* only. |
+| An HTTPS WinRM listener and a self-signed certificate (with `-ConfigureHttps`) | Encrypted, checked connections from the appliance. | |
+
+### 1. Check WinRM
+
+```powershell
+Get-Service WinRM                          # must be Running (Windows Server normally has it on)
+Get-NetConnectionProfile                   # a "Public" network blocks Enable-PSRemoting unless you add -SkipNetworkProfileCheck
+```
+If WinRM has never been set up, add `-EnablePSRemoting` to the install command below.
+
+### 2. Install the endpoint, with an HTTPS listener
+
+**Easiest: let the appliance write the command for you.** On the appliance, open Hyper-V, **Nodes**, "Install on a host", "A single host in a workgroup". Fill
+in the host name and IP address the appliance will use to reach this host, leave "Only accept connections from" as the appliance's own address, and press
+**Download Install-HvDash.ps1**. Copy that one file to the host (it contains this whole kit, and checks that it arrived intact) and run, in an elevated prompt:
+
+```powershell
+.\Install-HvDash.ps1 -WhatIf        # shows what it would do and changes nothing
+.\Install-HvDash.ps1
+```
+
+If Windows refuses to run it because it came from the Internet: `Unblock-File .\Install-HvDash.ps1`, or `powershell -ExecutionPolicy Bypass -File .\Install-HvDash.ps1`.
+It has two extra switches: `-Elevate` and `-EnablePSRemoting` (see below), and `-ExtractTo C:\HvDash` unpacks the kit without installing anything.
+The file contains no password; it asks for the new local account's password on the host. Then go to step 3.
+
+**Or by hand**, from this kit's folder. Use `-WhatIf` first. Registering the endpoint restarts WinRM briefly.
+
+```powershell
+# the appliance reaches the host by name (DNS resolves it) or by IP address; give what it will use. -AllowFrom limits the firewall rule.
+.\Install-HvDashNode.ps1 -Local -ConfigureHttps -DnsName HV01 -IPAddress 10.0.0.5 -AllowFrom 10.0.0.9 -WhatIf
+.\Install-HvDashNode.ps1 -Local -ConfigureHttps -DnsName HV01 -IPAddress 10.0.0.5 -AllowFrom 10.0.0.9
+```
+
+It asks for a password for `hvdash-conn` (choose a long random one: you type it into the appliance once). It then prints **who may open the
+endpoint**, and, because of `-ConfigureHttps`, a block that starts `-----BEGIN CERTIFICATE-----`.
+
+* **`-DnsName` / `-IPAddress` must match how the appliance will connect.** The certificate is checked: connecting by an address that is not
+  in the certificate, or by a name that is not, is refused. Give both if you are not sure.
+* If you have no DNS for the host, list it on the appliance by IP address and pass that address with `-IPAddress`.
+* Check the line "Who may open the HvDashCollector endpoint" names `HV01\HvDash-Collectors`. If it does not, the installer warns; grant access with
+  `Set-PSSessionConfiguration -Name HvDashCollector -ShowSecurityDescriptorUI`.
+
+Plain HTTP (port 5985) also works with NTLM (the traffic is encrypted at the message level) and needs no certificate: skip `-ConfigureHttps`
+and untick "Use HTTPS" on the appliance. HTTPS is recommended.
+
+### 3. Tell the appliance
+
+Hyper-V, **Nodes**:
+
+* **Hosts to poll**: `HV01` (or the IP address you gave `-IPAddress`).
+* **Connect account**: `hvdash-conn` (if it is refused, try `HV01\hvdash-conn`), and the password.
+* **CA certificate to trust**: paste the whole `-----BEGIN CERTIFICATE----- ... -----END CERTIFICATE-----` block the installer printed (it is also in
+  `C:\ProgramData\HvDash\hvdash-HV01.pem`). Leave "Check the node's TLS certificate" ticked.
+
+Save, press **Test** next to the host, then from the appliance's console run `sudo uappctl run hyperv-dashboard poll`.
+
+### 4. What a single host shows
+
+The Overview, Hosts, VMs and Alerts pages work as for a cluster. Two things differ:
+
+* **Storage** lists the host's own disks by drive letter (`HV01 C:`, `HV01 D:`) with free space and low-space alerts. A disk mounted only in a
+  folder, with no drive letter, is not listed.
+* **Findings** (orphaned disk files, leftover checkpoint chains) search only the folders the host's VMs were found in, plus any you add on the Nodes
+  page ("Disk files on a host that is not in a cluster"). The operating-system folders and the whole system drive are refused, both on the appliance and on
+  the host, so the endpoint cannot be used to browse the system.
+
+Physical-disk health appears only if Windows can see the disks themselves. Behind a hardware RAID controller it usually cannot: use the controller's own tools
+for drive health.
+
+### 5. If the storage information is empty
+
+The collector runs as a virtual account in *Hyper-V Administrators*. The storage cmdlets may need more and, when they lack it, return nothing instead of an
+error (the appliance then keeps what it had and flags the collector as failing). To find out whether that is the cause, re-run the installer with `-Elevate`,
+which also puts the virtual account in *Administrators*:
+
+```powershell
+.\Install-HvDashNode.ps1 -Local -Elevate        # add -ConfigureHttps ... again only if the listener should be recreated; an existing one is left alone
+```
+The endpoint still exposes nothing but the read-only functions, and `-Elevate` only affects what those functions can read. If the storage appears, note that in
+your records; if it does not, the cause is something else (a RAID controller, for example). Take `-Elevate` back by running the installer without it.
+
+### 6. Check the lockdown (optional, from a Windows machine)
+
+```powershell
+$cred = Get-Credential HV01\hvdash-conn
+.\tools\Invoke-HvDashProbe.ps1 -Node HV01 -Collector Get-HvDashHostState -Credential $cred -UseSSL
+.\tools\Invoke-HvDashProbe.ps1 -Node HV01 -Collector Get-HvDashVhdScan -Folder 'D:\VMs' -Credential $cred -UseSSL
+```
+(This Windows machine must trust the certificate, or use plain HTTP and have the host in its TrustedHosts: that rule is for Windows clients only; the Linux
+appliance does not need it.) These must be refused: `Get-Process`, `Get-VM`, and `Get-HvDashVhdScan -Folder 'C:\Windows'`.
+
+---
+
+## Domain host (a cluster, or domain-joined standalone hosts)
+
 
 ## What you create
 
@@ -71,7 +189,8 @@ the minimum that works is the one thing this kit cannot know in advance.
 
 ## 4. Install the endpoint (elevated PowerShell, on each node, one at a time)
 
-Registering the endpoint restarts WinRM briefly. Run it from this kit's folder:
+Registering the endpoint restarts WinRM briefly. You can also have the appliance generate a one-file installer with these two names already filled in
+(Hyper-V, Nodes, "Install on a host", "A host in a domain"): copy `Install-HvDash.ps1` to the node and run it with `-WhatIf` first, then without. Or run it from this kit's folder:
 
 ```powershell
 .\Install-HvDashNode.ps1 -ConnectGroup 'CORP\HvDash-Collectors' -RunAsGmsa 'CORP\svc-hvdash-run' -WhatIf
