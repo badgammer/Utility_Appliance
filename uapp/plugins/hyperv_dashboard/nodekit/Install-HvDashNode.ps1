@@ -88,7 +88,7 @@ if ($PSCmdlet.ShouldProcess($TranscriptDir, 'Create transcript directory')) {
 if ($isLocal) {
     if (-not (Get-LocalGroup -Name $groupName -ErrorAction SilentlyContinue)) {
         if ($PSCmdlet.ShouldProcess($groupName, 'Create local group')) {
-            New-LocalGroup -Name $groupName -Description 'May open the HvDashCollector endpoint and nothing else' | Out-Null
+            New-LocalGroup -Name $groupName -Description 'HvDash collector: may open the endpoint' | Out-Null
         }
     }
     if (-not (Get-LocalUser -Name $ConnectUser -ErrorAction SilentlyContinue)) {
@@ -97,7 +97,7 @@ if ($isLocal) {
         }
         if ($PSCmdlet.ShouldProcess($ConnectUser, 'Create local user')) {
             New-LocalUser -Name $ConnectUser -Password $ConnectPassword -PasswordNeverExpires -UserMayNotChangePassword -AccountNeverExpires `
-                -Description 'HvDash collector: no rights, may only open the HvDashCollector endpoint' | Out-Null
+                -Description 'HvDash collector: no rights, endpoint only' | Out-Null
         }
     } else {
         Write-Host "Local user '$ConnectUser' already exists; its password is left as it is."

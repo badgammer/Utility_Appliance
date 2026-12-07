@@ -215,3 +215,17 @@ def test_the_setup_guide_covers_a_single_workgroup_host():
     for needle in ("workgroup", "-Local", "-ConfigureHttps", "-IPAddress", "Hyper-V Administrators", "-Elevate", "hvdash-conn", "CA certificate to trust", "Enable-PSRemoting",
                    "Install-HvDash.ps1", "Install on a host", "Unblock-File", "-ExtractTo"):
         assert needle in guide, needle
+
+
+def test_the_local_account_cmdlets_are_given_values_inside_the_limits_windows_enforces():
+    """A real failure on first contact with a Windows host: New-LocalGroup / New-LocalUser refuse a -Description over 48 characters
+    ("Cannot validate argument on parameter 'Description'"). Nothing here can run PowerShell, so the limits are checked from the source.
+    Limits (Windows PowerShell 5.1, Microsoft.PowerShell.LocalAccounts): -Description 48, user -Name 20."""
+    descriptions = re.findall(r"-Description\s+'([^']*)'", INSTALL)
+    assert len(descriptions) == 2, descriptions                                           # the group and the user: if one is added, it is checked too
+    for d in descriptions:
+        assert len(d) <= 48, f"{len(d)} characters (max 48): {d!r}"
+    assert "$ConnectUser = 'hvdash-conn'" in INSTALL.replace("[string]", "") or "[string]$ConnectUser = 'hvdash-conn'" in INSTALL
+    assert len("hvdash-conn") <= 20
+    from uapp.plugins.hyperv_dashboard import installer
+    assert installer._USER_RE.pattern.endswith("{0,19}$")                                  # the generator allows at most 20 characters, the same limit
