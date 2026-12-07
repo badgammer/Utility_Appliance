@@ -321,3 +321,38 @@ def test_test_node_reports_success_and_each_kind_of_failure():
     t, _l, _c = make([("raise", type("AuthenticationError", (Exception,), {})("401"))])
     r = tp.test_node(t, "HV01")
     assert not r["ok"] and r["kind"] == "auth"
+
+
+# ------------------------------------------------------------------ the error a real host gave on first contact
+ROLE_FAULT = ("Received a WSMan fault message. (Code: 2150992672, Machine: 172.18.0.19, Provider: HvDashCollector, Provider Path: C:\\Windows\\system32\\pwrshplugin.dll, "
+              "Provider Fault: Could not find the role capability, 'HvDashCollector'. The role capability must be a file named 'HvDashCollector.psrc' within a "
+              "'RoleCapabilities' directory in a module in the current module path.)")
+
+
+def test_the_role_capability_fault_from_a_real_host_is_recognised_and_says_what_to_do():
+    e = tp.classify(type("WSManFaultError", (Exception,), {})(ROLE_FAULT), "172.18.0.19", Conn())
+    assert e.kind == "endpoint" and e.connectivity
+    assert "accepted the sign-in" in e.message and "cannot find its role definition (HvDashCollector.psrc)" in e.message
+    assert "Download a new Install-HvDash.ps1" in e.message and "version folder" in e.message
+    assert "Unexpected error" not in e.message and len(e.message) < 600                       # the message carries the answer, not a pasted fault
+    assert "2150992672" in e.detail                                                           # and the node's raw text is still there for anyone who wants it
+
+
+def test_a_wsman_fault_we_have_no_rule_for_shows_the_nodes_own_words_not_a_truncated_dump():
+    text = "Received a WSMan fault message. (Code: 2150859046, Machine: hv1, Provider: HvDashCollector, Provider Path: C:\\x.dll, Provider Fault: The disk is on fire.)"
+    e = tp.classify(type("WSManFaultError", (Exception,), {})(text), "hv1", Conn())
+    assert e.kind == "protocol" and e.message == "hv1 reported: The disk is on fire."
+    assert tp.provider_fault(text) == "The disk is on fire." and tp.provider_fault("no fault here") == "" and tp.provider_fault("") == ""
+    long_fault = "Received a WSMan fault message. (Code: 1, Provider Fault: " + "x " * 400 + ")"
+    assert len(tp.classify(Exception(long_fault), "n", Conn()).message) < 400
+
+
+def test_a_role_capability_error_through_a_real_call_marks_the_node_unreachable_with_that_message():
+    t, _lib, _c = make([("raise", type("WSManFaultError", (Exception,), {})(ROLE_FAULT))])
+    r = tp.test_node(t, "172.18.0.19")
+    assert not r["ok"] and r["kind"] == "endpoint" and "role definition" in r["message"] and "WSManFault" in r["detail"]
+
+
+def test_other_endpoint_errors_still_classify_as_before():
+    assert tp.classify(type("WSManFaultError", (Exception,), {})("Cannot find the HvDashCollector session configuration"), "n", Conn()).message.startswith("n has no 'HvDashCollector' endpoint")
+    assert tp.classify(type("WSManFaultError", (Exception,), {})("Access is denied."), "n", Conn()).kind == "access"

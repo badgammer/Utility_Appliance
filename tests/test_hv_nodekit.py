@@ -8,6 +8,7 @@ import re
 import pytest
 
 from uapp.plugins.hyperv_dashboard import transport
+from pshelp import check_balance
 from uapp.plugins.hyperv_dashboard.model import COLLECTORS
 
 KIT = os.path.join(os.path.dirname(transport.__file__), "nodekit")
@@ -129,16 +130,26 @@ def test_the_module_never_changes_anything():
     assert "Set-Content" not in code and "Out-File" not in code and ">>" not in code
 
 
-@pytest.mark.parametrize("path", ["HvDash.Node/HvDash.Node.psm1", "Install-HvDashNode.ps1", "tools/Invoke-HvDashProbe.ps1"])
+@pytest.mark.parametrize("path", ["HvDash.Node/HvDash.Node.psm1", "Install-HvDashNode.ps1", "tools/Invoke-HvDashProbe.ps1", "HvDash.Node/HvDash.Node.psd1",
+                                  "HvDash.Node/RoleCapabilities/HvDashCollector.psrc"])
 def test_scripts_are_structurally_sound(path):
-    text = strip_noise(read(*path.split("/")))
-    for pair in ("()", "[]"):
-        assert text.count(pair[0]) == text.count(pair[1]), (path, pair)
-    assert "\r" not in read(*path.split("/")), "sources are kept with LF; the download converts them to CRLF"
+    """(), [] and {} balance, judged by a lexer that understands PowerShell quoting, nested $( ) and here-strings (tests/pshelp.py). The regex
+    stripping this replaced miscounted a correct installer once, which is why it was replaced rather than patched."""
+    text = read(*path.split("/"))
+    assert check_balance(text) == [], path
+    assert "\r" not in text, "sources are kept with LF; the download converts them to CRLF"
+    text.encode("ascii")                                                                   # Windows PowerShell 5.1 misreads non-ASCII in a script with no BOM
 
 
-def test_the_psm1_braces_balance():
-    assert strip_noise(PSM1).count("{") == strip_noise(PSM1).count("}")
+def test_the_bracket_checker_itself_catches_what_it_is_for():
+    for broken in ("if ($a) { 1\n", "foo())\n", "$a = 'abc\n", "{ ( } )\n", "$x = @(1, 2\n"):
+        assert check_balance(broken), broken
+    assert check_balance("$a = '}' ; $b = \"{ $(if ($x) { '(' }) }\" ; <# ( #> # {\n") == []        # brackets inside strings and comments do not count
+    assert check_balance("$h = @'\n{ ( [\n'@\n$x = 1\n") == []                                       # nor inside a here-string
+    # a double quote INSIDE $( ) belongs to the sub-expression, not to the outer string: reading it as the end of the string would flip every
+    # bracket after it from "inside a string" to "code" (or the reverse) and misjudge the rest of the file
+    assert check_balance('$a = "x $(Get-Thing "}" ) y"\n$b = {\n}\n') == []
+    assert check_balance('$a = "x $(Get-Thing "(" ) y" ; $b = (\n') != []
 
 
 def test_the_module_version_moved_with_the_contract_and_the_installer_reads_it():
@@ -174,14 +185,16 @@ def test_the_workgroup_endpoint_runs_as_a_virtual_account_with_only_hyper_v_admi
     assert "[string[]]$VirtualAccountGroups = @('Hyper-V Administrators')" in INSTALL
     assert "-RunAsVirtualAccount -RunAsVirtualAccountGroups $vgroups" in INSTALL
     assert "if ($Elevate -and ($vgroups -notcontains 'Administrators'))" in INSTALL
-    local_part = INSTALL[INSTALL.index("if ($isLocal) {\n    $vgroups"):INSTALL.index("Test-PSSessionConfigurationFile")]
-    assert "GroupManagedServiceAccount" not in local_part.split("} else {")[0]          # a workgroup host has no gMSA
-    assert "-GroupManagedServiceAccount $RunAsGmsa" in INSTALL                            # the domain path is unchanged
+    block = INSTALL[INSTALL.index("if ($isLocal) {\n        $vgroups"):INSTALL.index("Test-PSSessionConfigurationFile")]
+    local_branch, domain_branch = block.split("} else {")
+    assert "GroupManagedServiceAccount" not in local_branch                              # a workgroup host has no gMSA
+    assert "-GroupManagedServiceAccount $RunAsGmsa" in domain_branch                      # the domain path is unchanged
 
 
 def test_only_the_local_group_may_connect_and_the_account_gets_no_other_rights():
     assert '$connectPrincipal = "$env:COMPUTERNAME\\$groupName"' in INSTALL and "$groupName = 'HvDash-Collectors'" in INSTALL
-    assert "RoleDefinitions     = @{ $connectPrincipal = @{ RoleCapabilities = 'HvDashCollector' } }" in INSTALL
+    assert "RoleDefinitions     = @{ $connectPrincipal = $role }" in INSTALL               # only that principal is given the role
+    assert "$role = if ($explicit) { @{ RoleCapabilityFiles = $roleFile } } else { @{ RoleCapabilities = $roleName } }" in INSTALL
     assert "Add-LocalGroupMember -Group $groupName -Member $ConnectUser" in INSTALL
     for forbidden in ("Add-LocalGroupMember -Group 'Administrators'", "Remote Management Users", "Set-Item WSMan", "AllowUnencrypted", "TrustedHosts"):
         assert forbidden not in INSTALL, forbidden
@@ -213,7 +226,7 @@ def test_the_probe_takes_a_credential_and_can_scan_a_folder():
 def test_the_setup_guide_covers_a_single_workgroup_host():
     guide = read("SETUP.md")
     for needle in ("workgroup", "-Local", "-ConfigureHttps", "-IPAddress", "Hyper-V Administrators", "-Elevate", "hvdash-conn", "CA certificate to trust", "Enable-PSRemoting",
-                   "Install-HvDash.ps1", "Install on a host", "Unblock-File", "-ExtractTo"):
+                   "Install-HvDash.ps1", "Install on a host", "Unblock-File", "-ExtractTo", "cannot find its role definition", "#4105", "Get-PSSessionCapability"):
         assert needle in guide, needle
 
 
@@ -229,3 +242,81 @@ def test_the_local_account_cmdlets_are_given_values_inside_the_limits_windows_en
     assert len("hvdash-conn") <= 20
     from uapp.plugins.hyperv_dashboard import installer
     assert installer._USER_RE.pattern.endswith("{0,19}$")                                  # the generator allows at most 20 characters, the same limit
+
+
+
+# ------------------------------------------------------------------ where the module is installed (a real failure on first contact with a Windows host)
+def jea_find_role_capability(module_path_entries, name):
+    """What Windows does to find a JEA role definition (PowerShell issue #4105): for each folder in the module path, for each module folder in it,
+    look for RoleCapabilities\\<name>.psrc DIRECTLY inside the module folder. It does not look inside version subfolders."""
+    found = []
+    for entry in module_path_entries:
+        if not os.path.isdir(entry):
+            continue
+        for module in sorted(os.listdir(entry)):
+            candidate = os.path.join(entry, module, "RoleCapabilities", name + ".psrc")
+            if os.path.isfile(candidate):
+                found.append(candidate)
+    return found
+
+
+def lay_out_like_the_installer(modules_dir, versioned):
+    """Copy the kit's module into a Modules folder the way the installer does (versioned=True is the layout that broke)."""
+    import shutil
+    src = os.path.join(KIT, "HvDash.Node")
+    dest = os.path.join(modules_dir, "HvDash.Node", *( [re.search(r"ModuleVersion\s*=\s*'([0-9.]+)'", PSD1).group(1)] if versioned else []))
+    shutil.copytree(src, dest)
+    return dest
+
+
+def test_the_kit_laid_out_the_way_the_installer_now_does_it_has_a_role_definition_windows_can_find(tmp_path):
+    lay_out_like_the_installer(str(tmp_path), versioned=False)
+    found = jea_find_role_capability([str(tmp_path)], "HvDashCollector")
+    assert [os.path.relpath(f, tmp_path).replace(os.sep, "/") for f in found] == ["HvDash.Node/RoleCapabilities/HvDashCollector.psrc"]
+    assert os.path.isfile(tmp_path / "HvDash.Node" / "HvDash.Node.psd1") and os.path.isfile(tmp_path / "HvDash.Node" / "HvDash.Node.psm1")
+
+
+def test_the_version_folder_layout_that_failed_in_the_field_is_NOT_found_by_the_same_search(tmp_path):
+    """This is the failure: it registered fine, then every connection said 'Could not find the role capability'. The test exists so a return to that
+    layout (or a kit that nests the role file deeper) is caught here, not on a customer's host."""
+    lay_out_like_the_installer(str(tmp_path), versioned=True)
+    assert jea_find_role_capability([str(tmp_path)], "HvDashCollector") == []
+
+
+def test_the_role_name_the_endpoint_asks_for_is_the_file_name_the_kit_ships():
+    assert os.path.isfile(os.path.join(KIT, "HvDash.Node", "RoleCapabilities", "HvDashCollector.psrc"))
+    assert "$roleName = 'HvDashCollector'" in INSTALL and "RoleCapabilities = $roleName" in INSTALL
+
+
+def test_the_installer_puts_the_module_directly_in_its_own_folder_and_replaces_any_older_copy():
+    dest = re.search(r"^\$dest\s*=\s*(.*)$", INSTALL, re.M).group(1)
+    assert "$ver" not in dest and dest.endswith("'WindowsPowerShell\\Modules\\HvDash.Node'"), dest          # no version subfolder
+    assert "Remove-Item -LiteralPath $dest -Recurse -Force" in INSTALL                      # clears a version folder left by the older installer
+    assert INSTALL.index("Remove-Item -LiteralPath $dest") < INSTALL.index("Copy-Item -Path (Join-Path $src '*') -Destination $dest")
+    assert "Join-Path $programFiles 'WindowsPowerShell\\Modules\\HvDash.Node'" in INSTALL
+    assert "if ($env:ProgramW6432) { $env:ProgramW6432 } else { $env:ProgramFiles }" in INSTALL   # a 32-bit PowerShell's ProgramFiles is the x86 folder WinRM does not search
+
+
+def test_the_installer_proves_the_role_definition_is_findable_before_it_registers_anything():
+    fn = re.search(r"function Find-HvDashRoleCapability \{(.*?)\n\}\n", INSTALL, re.S).group(1)
+    assert "RoleCapabilities\\$Name.psrc" in fn and "Get-ChildItem -LiteralPath $dir -Directory" in fn
+    assert "GetEnvironmentVariable('PSModulePath', 'Machine')" in fn                        # the machine path WinRM uses, not this session's
+    assert "$found = @(Find-HvDashRoleCapability $roleName)" in INSTALL and "if ($found.Count -eq 0) {" in INSTALL
+    assert INSTALL.index("Find-HvDashRoleCapability $roleName") < INSTALL.index("Register-PSSessionConfiguration")
+    assert INSTALL.index("Find-HvDashRoleCapability $roleName") < INSTALL.index("New-LocalGroup")      # before any account is created
+    assert "Windows will find the role definition at:" in INSTALL
+
+
+def test_a_workgroup_install_asks_windows_what_the_endpoint_grants_and_falls_back_to_the_files_full_path():
+    assert "Get-PSSessionCapability -ConfigurationName HvDashCollector -Username $User" in INSTALL
+    assert "$expectedFunctions = @((Import-PowerShellDataFile (Join-Path $src 'HvDash.Node.psd1')).FunctionsToExport).Count" in INSTALL
+    assert "if ($isLocal) { @($false, $true) } else { @($false) }" in INSTALL                 # a fallback only where it can be verified
+    assert "@{ RoleCapabilityFiles = $roleFile }" in INSTALL and "@{ RoleCapabilities = $roleName }" in INSTALL
+    assert "if ($check.Error -notmatch 'role capabilit')" in INSTALL                          # any other failure is reported, not 'fixed' by re-registering
+    assert "if (-not $PSCmdlet.ShouldProcess('HvDashCollector', 'Register PSSession configuration')) { break }" in INSTALL      # -WhatIf registers nothing
+    assert INSTALL.count("Register-PSSessionConfiguration -Name HvDashCollector") == 1       # one call site, run once per attempt
+
+
+def test_the_modules_exported_function_count_is_what_the_installer_will_check_for():
+    exported = quoted_list(PSD1, "FunctionsToExport")
+    assert len(exported) == len(COLLECTORS) and exported == CMDLETS

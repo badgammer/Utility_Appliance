@@ -61,7 +61,29 @@ $groupName = 'HvDash-Collectors'
 
 $src  = Join-Path $PSScriptRoot 'HvDash.Node'
 $ver  = (Import-PowerShellDataFile (Join-Path $src 'HvDash.Node.psd1')).ModuleVersion
-$dest = Join-Path $env:ProgramFiles "WindowsPowerShell\Modules\HvDash.Node\$ver"
+$expectedFunctions = @((Import-PowerShellDataFile (Join-Path $src 'HvDash.Node.psd1')).FunctionsToExport).Count
+
+# The module goes DIRECTLY in its own folder, not in a version subfolder (...\HvDash.Node\0.3.0). Windows looks for a JEA role definition
+# (RoleCapabilities\HvDashCollector.psrc) one level inside each module folder and does not look inside version folders, so with a version
+# folder the endpoint registers fine and then fails every connection with "Could not find the role capability" (PowerShell issue #4105).
+# $env:ProgramW6432 is the real "Program Files" even from a 32-bit PowerShell, whose $env:ProgramFiles is the x86 folder WinRM does not search.
+$programFiles = if ($env:ProgramW6432) { $env:ProgramW6432 } else { $env:ProgramFiles }
+$dest     = Join-Path $programFiles 'WindowsPowerShell\Modules\HvDash.Node'
+$roleName = 'HvDashCollector'
+$roleFile = Join-Path $dest "RoleCapabilities\$roleName.psrc"
+
+function Find-HvDashRoleCapability {
+    # What Windows does to find a role definition: <each folder in the machine module path>\<each module folder>\RoleCapabilities\<name>.psrc.
+    param([string]$Name)
+    $dirs = @([Environment]::GetEnvironmentVariable('PSModulePath', 'Machine') -split ';') + @(Join-Path $programFiles 'WindowsPowerShell\Modules')
+    foreach ($dir in ($dirs | Where-Object { $_ } | ForEach-Object { [Environment]::ExpandEnvironmentVariables($_) } | Select-Object -Unique)) {
+        if (-not (Test-Path -LiteralPath $dir)) { continue }
+        foreach ($module in @(Get-ChildItem -LiteralPath $dir -Directory -ErrorAction SilentlyContinue)) {
+            $candidate = Join-Path $module.FullName "RoleCapabilities\$Name.psrc"
+            if (Test-Path -LiteralPath $candidate) { $candidate }
+        }
+    }
+}
 
 if ($isLocal) {
     $connectPrincipal = "$env:COMPUTERNAME\$groupName"
@@ -76,9 +98,15 @@ if ($isLocal) {
     $RunAsGmsa = $RunAsGmsa.TrimEnd('$')   # New-PSSessionConfigurationFile expects DOMAIN\Name without the $
 }
 
-if ($PSCmdlet.ShouldProcess($dest, 'Copy module')) {
+if ($PSCmdlet.ShouldProcess($dest, "Install module version $ver (replacing any earlier copy, including a version folder left by an older installer)")) {
+    if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Recurse -Force }
     New-Item -ItemType Directory -Path $dest -Force | Out-Null
     Copy-Item -Path (Join-Path $src '*') -Destination $dest -Recurse -Force
+    $found = @(Find-HvDashRoleCapability $roleName)
+    if ($found.Count -eq 0) {
+        throw "The role definition $roleName.psrc was copied to $roleFile but Windows would not find it there: it is not directly inside a module folder under the machine module path. Check the folders in the machine PSModulePath."
+    }
+    Write-Host "Module installed to $dest. Windows will find the role definition at: $($found[0])"
 }
 if ($PSCmdlet.ShouldProcess($TranscriptDir, 'Create transcript directory')) {
     New-Item -ItemType Directory -Path $TranscriptDir -Force | Out-Null
@@ -109,26 +137,43 @@ if ($isLocal) {
 }
 
 # ---- the endpoint
-$pssc = Join-Path $env:TEMP 'HvDashCollector.pssc'
-$config = @{
-    Path                = $pssc
-    SessionType         = 'RestrictedRemoteServer'
-    TranscriptDirectory = $TranscriptDir
-    RoleDefinitions     = @{ $connectPrincipal = @{ RoleCapabilities = 'HvDashCollector' } }
-    Author              = 'HvDash'
-    Description         = 'HvDash read-only collector endpoint'
-}
-if ($isLocal) {
-    $vgroups = @($VirtualAccountGroups)
-    if ($Elevate -and ($vgroups -notcontains 'Administrators')) { $vgroups += 'Administrators' }
-    New-PSSessionConfigurationFile @config -RunAsVirtualAccount -RunAsVirtualAccountGroups $vgroups
-} else {
-    New-PSSessionConfigurationFile @config -GroupManagedServiceAccount $RunAsGmsa
+function Test-HvDashEndpoint {
+    # Asks Windows what the endpoint gives this user. This is the step that fails when the role definition cannot be found, so doing it here
+    # finds the problem during installation instead of at the appliance's first connection.
+    param([string]$User, [int]$Expected)
+    try {
+        $cmds = @(Get-PSSessionCapability -ConfigurationName HvDashCollector -Username $User -ErrorAction Stop | Where-Object { $_.Name -like 'Get-HvDash*' })
+        [pscustomobject]@{ Ok = ($cmds.Count -eq $Expected); Count = $cmds.Count; Error = $null }
+    } catch {
+        [pscustomobject]@{ Ok = $false; Count = 0; Error = $_.Exception.Message }
+    }
 }
 
-Test-PSSessionConfigurationFile -Path $pssc -Verbose | Out-Null
+# First by the role's name (the normal way). On a workgroup host, if Windows says it cannot find the role definition, register again naming
+# the file itself (supported on Windows 10 1703 / Server 2016 and later).
+$attempts = if ($isLocal) { @($false, $true) } else { @($false) }
+foreach ($explicit in $attempts) {
+    $role = if ($explicit) { @{ RoleCapabilityFiles = $roleFile } } else { @{ RoleCapabilities = $roleName } }
+    $pssc = Join-Path $env:TEMP 'HvDashCollector.pssc'
+    $config = @{
+        Path                = $pssc
+        SessionType         = 'RestrictedRemoteServer'
+        TranscriptDirectory = $TranscriptDir
+        RoleDefinitions     = @{ $connectPrincipal = $role }
+        Author              = 'HvDash'
+        Description         = 'HvDash read-only collector endpoint'
+    }
+    if ($isLocal) {
+        $vgroups = @($VirtualAccountGroups)
+        if ($Elevate -and ($vgroups -notcontains 'Administrators')) { $vgroups += 'Administrators' }
+        New-PSSessionConfigurationFile @config -RunAsVirtualAccount -RunAsVirtualAccountGroups $vgroups
+    } else {
+        New-PSSessionConfigurationFile @config -GroupManagedServiceAccount $RunAsGmsa
+    }
 
-if ($PSCmdlet.ShouldProcess('HvDashCollector', 'Register PSSession configuration')) {
+    Test-PSSessionConfigurationFile -Path $pssc -Verbose | Out-Null
+
+    if (-not $PSCmdlet.ShouldProcess('HvDashCollector', 'Register PSSession configuration')) { break }
     if (Get-PSSessionConfiguration -Name HvDashCollector -ErrorAction SilentlyContinue) {
         Unregister-PSSessionConfiguration -Name HvDashCollector -Force
     }
@@ -140,8 +185,25 @@ if ($PSCmdlet.ShouldProcess('HvDashCollector', 'Register PSSession configuration
     if ($perm -notmatch [regex]::Escape(($connectPrincipal -split '\\')[-1])) {
         Write-Warning "'$connectPrincipal' is not in that list, so the appliance's account will be refused. Grant it access with: Set-PSSessionConfiguration -Name HvDashCollector -ShowSecurityDescriptorUI"
     }
-    Write-Host "Registered. From a Windows machine that can reach this host: Invoke-Command -ComputerName $env:COMPUTERNAME -ConfigurationName HvDashCollector -ScriptBlock { Get-Command }"
+    if (-not $isLocal) { break }     # a domain host: there is no single account to ask about here
+
+    $user  = "$env:COMPUTERNAME\$ConnectUser"
+    $check = Test-HvDashEndpoint $user $expectedFunctions
+    if ($check.Ok) {
+        Write-Host "Checked: the endpoint gives $user all $($check.Count) collector functions$(if ($explicit) { ' (the role definition is referenced by its full path)' })."
+        break
+    }
+    if ($check.Error -notmatch 'role capabilit') {
+        Write-Warning "Could not confirm what the endpoint gives $user ($($check.Count) of $expectedFunctions collector functions): $($check.Error)"
+        break
+    }
+    if ($explicit) {
+        Write-Warning "Windows still cannot find the role definition: $($check.Error)"
+        break
+    }
+    Write-Warning 'Windows could not find the role definition by name. Registering the endpoint again with the role definition''s full path.'
 }
+Write-Host "Registered. From a Windows machine that can reach this host: Invoke-Command -ComputerName $env:COMPUTERNAME -ConfigurationName HvDashCollector -ScriptBlock { Get-Command }"
 
 # ---- workgroup: an HTTPS listener with a certificate the appliance can be told to trust
 if ($isLocal -and $ConfigureHttps) {

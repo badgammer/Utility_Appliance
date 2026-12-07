@@ -109,7 +109,29 @@ which also puts the virtual account in *Administrators*:
 The endpoint still exposes nothing but the read-only functions, and `-Elevate` only affects what those functions can read. If the storage appears, note that in
 your records; if it does not, the cause is something else (a RAID controller, for example). Take `-Elevate` back by running the installer without it.
 
-### 6. Check the lockdown (optional, from a Windows machine)
+### 6. If the appliance says the endpoint "cannot find its role definition"
+
+The appliance's Test button (or `poll`) reports this when the sign-in worked and the endpoint exists, but Windows cannot find `HvDashCollector.psrc`. Windows looks for a role definition
+**directly inside** each module folder (`...\Modules\HvDash.Node\RoleCapabilities\`) and does **not** search version folders (`...\HvDash.Node\0.3.0\...`) (PowerShell issue #4105). Installers
+before plugin version 1.1.1 used a version folder. **Fix: download a new `Install-HvDash.ps1` from the appliance and run it again**: it replaces the old copy, installs the module directly under
+`HvDash.Node`, checks that Windows can find the role definition before it registers anything, and (workgroup host) asks Windows what the endpoint grants the account.
+
+To repair a host by hand, without re-running the installer:
+
+```powershell
+$m = Join-Path $env:ProgramFiles 'WindowsPowerShell\Modules\HvDash.Node'
+Get-ChildItem $m -Recurse | Select-Object -ExpandProperty FullName     # you want HvDash.Node.psd1 and RoleCapabilities\HvDashCollector.psrc directly under $m
+# if they are under a version folder, move them up one level and remove the folder
+Get-ChildItem $m -Directory | Where-Object Name -match '^\d+(\.\d+)+$' | ForEach-Object {
+    Copy-Item (Join-Path $_.FullName '*') $m -Recurse -Force
+    Remove-Item $_.FullName -Recurse -Force
+}
+# ask Windows what the endpoint gives the account (workgroup host); this is what the appliance's connection does
+Get-PSSessionCapability -ConfigurationName HvDashCollector -Username "$env:COMPUTERNAME\hvdash-conn" | Where-Object Name -like 'Get-HvDash*' | Select-Object Name
+```
+You should see all the `Get-HvDash...` functions. If the command still says it cannot find the role capability, run `Restart-Service WinRM` and try again.
+
+### 7. Check the lockdown (optional, from a Windows machine)
 
 ```powershell
 $cred = Get-Credential HV01\hvdash-conn

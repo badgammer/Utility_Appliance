@@ -420,7 +420,9 @@ def test_the_installer_downloads_as_a_script_with_the_settings_and_the_kit_insid
     body.decode("ascii")
     assert b"\n" not in body.replace(b"\r\n", b"") and body.startswith(b"#requires -Version 5.1 -RunAsAdministrator")
     params, errors = I.parse({"mode": "local", "https": "1", "dns": "HV01", "ip": "10.0.0.5", "allow_from": "10.0.0.9"})
-    assert errors == [] and body == I.build(params, plugin_version="1.1.0")              # exactly what the generator makes, stamped with this plugin's version
+    version = pm.get("hyperv-dashboard").version
+    assert errors == [] and body == I.build(params, plugin_version=version)               # exactly what the generator makes, stamped with this plugin's version
+    assert f"plugin {version}".encode() in body
     assert b"DnsName = @('hv01')" in body and b"AllowFrom = '10.0.0.9'" in body
     assert body.count(b"@'\r\n") == 1
 

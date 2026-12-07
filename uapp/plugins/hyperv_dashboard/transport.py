@@ -29,6 +29,7 @@ requirement has been installed, and enabling it must not fail for want of the ve
 import json
 import logging
 import os
+import re
 import threading
 import time
 from dataclasses import dataclass
@@ -150,6 +151,15 @@ def _is_address(host: str) -> bool:
 
 
 # ------------------------------------------------------------------ turning exceptions into kinds
+_PROVIDER_FAULT_RE = re.compile(r"Provider Fault:\s*(.*?)\)*\s*$", re.S)
+
+
+def provider_fault(text: str) -> str:
+    """The node's own words from a WSMan fault ('... Provider Fault: Could not find the role capability ...'), one line, or ''."""
+    m = _PROVIDER_FAULT_RE.search(text or "")
+    return " ".join(m.group(1).split()) if m else ""
+
+
 def classify(exc: Exception, node: str, conn: Conn) -> TransportError:
     """The TransportError for an exception raised while opening a session or running a command."""
     if isinstance(exc, TransportError):
@@ -162,6 +172,13 @@ def classify(exc: Exception, node: str, conn: Conn) -> TransportError:
             or "invalid username or password" in low or "logon failure" in low:
         return TransportError("auth", f"{node} rejected the sign-in. Check the username and password on the Nodes page, "
                               "and that the account is not locked out or expired.", detail)
+    if "role capabilit" in low and ("could not find" in low or "cannot find" in low or "not found" in low):
+        # The endpoint exists and the sign-in worked, but Windows cannot find the endpoint's role definition (HvDashCollector.psrc). The
+        # cause is where the module was installed: an older installer put it in a version folder, which Windows does not search.
+        return TransportError("endpoint", f"{node} accepted the sign-in and has the '{conn.endpoint}' endpoint, but the endpoint cannot find its role "
+                              f"definition ({conn.endpoint}.psrc): the node module is not where Windows looks for it. Download a new "
+                              "Install-HvDash.ps1 from the Nodes page and run it again on that host (an installer from before plugin version 1.1.1 "
+                              "put the module in a version folder, which Windows does not search).", detail)
     if "session configuration" in low or "cannot find the" in low and "configuration" in low \
             or "no such session" in low or code == 2150858882:
         return TransportError("endpoint", f"{node} has no '{conn.endpoint}' endpoint. Run Install-HvDashNode.ps1 on that "
@@ -180,6 +197,9 @@ def classify(exc: Exception, node: str, conn: Conn) -> TransportError:
         return TransportError("network", f"Could not reach {node} on port {conn.port}: {text[:160]}", detail)
     if name == "WinRMTransportError":
         return TransportError("network", f"WinRM on {node} answered with an error: {text[:160]}", detail)
+    fault = provider_fault(text)
+    if fault:                                                   # a fault the node itself reported: its own words are the useful part
+        return TransportError("protocol", f"{node} reported: {fault[:300]}", detail)
     return TransportError("protocol", f"Unexpected error talking to {node}: {name}: {text[:200]}", detail)
 
 

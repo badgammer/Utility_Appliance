@@ -98,6 +98,9 @@ unpacks it to a temporary folder, and runs `Install-HvDashNode.ps1` with the set
   and, for a workgroup host, `-Elevate` and `-EnablePSRemoting`. If Windows refuses it because it came from the Internet, `Unblock-File` it or start it with `powershell -ExecutionPolicy Bypass -File`.
 - **It always matches the appliance.** The kit is generated from the files shipped in this plugin, so the script, the collectors and the plugin are the same version. After you update the
   appliance, download a new script. The header of the file names the plugin and module versions and the kit's SHA-256.
+- **It checks the host as well as itself.** Before it registers anything it proves Windows can find the endpoint's role definition (the module is installed directly under `HvDash.Node`,
+  not in a version folder, which Windows does not search); on a workgroup host it afterwards asks Windows what the endpoint gives the connect account, and if Windows cannot find the role definition by name
+  it registers the endpoint again naming the file's full path. A warning at the end of the run means one of those did not work.
 - **It checks itself.** A script copied through a remote console is easily cut short or altered. The script carries the kit's SHA-256 and refuses to run if the bytes do not match, with a message to
   download it again and copy it as a file rather than pasting its text.
 - **It contains no secret.** No password, no token, no address of the appliance beyond what you typed. If it has to create the local account, the *installer on the host* asks for that account's password.
@@ -227,7 +230,7 @@ contains no command that changes anything).
 **For the one-file installer, specifically.** The generation is tested: the file is plain ASCII with Windows line endings and no byte-order mark (Windows PowerShell 5.1 misreads anything else in a script), the kit
 inside it is byte-for-byte the kit the zip download serves, the hash in the file matches, every parameter it passes exists in the right parameter set of the real `Install-HvDashNode.ps1`, `-WhatIf` is handed on to it, and
 hostile input in every field is refused (and, were validation bypassed, the writer still refuses or quotes it). **Not tested, because there is no PowerShell where this was built:** that Windows PowerShell 5.1 actually runs the
-script: the here-string of about 26 KB (about 330 lines of text, 30 KB for the whole script), `Get-FileHash`, unpacking with `System.IO.Compression.ZipFile`, and the splatted call. Run it with `-WhatIf` on a lab host first.
+script: the here-string of about 26 KB (about 330 lines of text, 30 KB for the whole script), `Get-FileHash`, unpacking with `System.IO.Compression.ZipFile`, and the splatted call. Run it with `-WhatIf` on a lab host first. A first run on a real host found two problems I could not see from here: a local-account description over Windows' 48-character limit, and the version-folder layout above; the first real connection then got as far as the endpoint's own error, which shows the TLS connection, the local-account sign-in and the endpoint's access list work (certificate trust too, if "Check the node's TLS certificate" was ticked).
 
 **For the single-host / workgroup path, specifically.** The appliance side is tested: local-volume ingest, folder suggestion and scheduling, the folder rule (in Python,
 and the PowerShell copy of it is checked character for character against it), upgrading an existing database, a single listed host run end to end through the real collector
@@ -256,6 +259,7 @@ with a real TLS server on Python 3.12). **Not tested, because it needs a Windows
 | "has no 'HvDashCollector' endpoint" | `Install-HvDashNode.ps1` has not been run on that host, or the endpoint name differs from the Nodes page. |
 | "certificate ... is not trusted" | Paste the issuing CA's certificate on the Nodes page, or (lab only) untick the certificate check. |
 | "Could not reach ... on port 5986" | No HTTPS WinRM listener on the host, or a firewall in the way. Try untick HTTPS and port 5985. |
+| "accepted the sign-in ... but the endpoint cannot find its role definition (HvDashCollector.psrc)" | Windows does not search module **version folders** for a JEA role definition (PowerShell issue #4105), and installers before plugin 1.1.1 installed the module in one. Download a new `Install-HvDash.ps1` and run it again; it replaces the old copy and checks the role definition is findable. A by-hand repair is in the node kit's SETUP.md, section 6. |
 | "The term 'Get-HvDashHostInfo' is not recognized" | The node's module is older than the appliance's. Re-run the installer from the current kit. |
 | "answer says it came from ..." | The node list holds an alias. List the host by its own name. |
 | Storage is empty and Collectors shows `storage_health` failing "the run-as account probably lacks the rights" | See "Rights for the run-as account". |
