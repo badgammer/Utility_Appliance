@@ -1,0 +1,11 @@
+{# A row of small bars, one per time bucket: green = all checks good, red = all failed, amber = some failed, grey = no data. #}
+{% macro bars(items, bar_w=4, height=16) %}
+<svg class="pm-strip" width="{{ items|length * (bar_w + 1) }}" height="{{ height }}" role="img"
+     aria-label="Recent history, oldest on the left">
+  {% for it in items %}
+    {% set r = it.ratio %}
+    <rect x="{{ loop.index0 * (bar_w + 1) }}" y="0" width="{{ bar_w }}" height="{{ height }}" rx="1"
+          fill="{{ '#2a3948' if r is none else '#3fbf6f' if r >= 0.999 else '#e5534b' if r <= 0.001 else '#d8a531' }}"></rect>
+  {% endfor %}
+</svg>
+{% endmacro %}

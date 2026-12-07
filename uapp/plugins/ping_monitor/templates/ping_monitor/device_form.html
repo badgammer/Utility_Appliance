@@ -1,0 +1,56 @@
+{% extends "base.html" %}
+{% block title %}{{ 'Edit' if mode == 'edit' else 'Add' }} device{% endblock %}
+{% block content %}
+<h1>{{ 'Edit' if mode == 'edit' else 'Add' }} device</h1>
+{% set active_tab = 'new' if mode == 'new' else 'overview' %}
+{% include "ping_monitor/_subnav.html" %}
+<form method="post" class="card">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
+  <label for="name">Name</label>
+  <input type="text" id="name" name="name" required maxlength="60" value="{{ v.name }}" placeholder="core-switch">
+
+  <label for="host">Host (IP address or DNS name)</label>
+  <input type="text" id="host" name="host" required value="{{ v.host }}" placeholder="10.0.0.1">
+  <p class="helptext">Prefer IP addresses for network gear: if DNS is unavailable to this appliance, every device that is checked by name would look down.</p>
+
+  <label for="check_type">Check</label>
+  <select id="check_type" name="check_type" onchange="pmToggle()">
+    <option value="ping" {% if v.check_type == 'ping' %}selected{% endif %}>Ping (ICMP echo)</option>
+    <option value="tcp" {% if v.check_type == 'tcp' %}selected{% endif %}>TCP port</option>
+  </select>
+  <div id="pm-port">
+    <label for="port">TCP port</label>
+    <input type="number" id="port" name="port" min="1" max="65535" value="{{ v.port }}" placeholder="443">
+    <p class="helptext">The device counts as up when a connection to this port is accepted. Nothing is sent over it.</p>
+  </div>
+
+  <label for="parent">Sits behind (optional)</label>
+  <select id="parent" name="parent">
+    <option value="">(nothing: reached directly)</option>
+    {% for p in parents %}<option value="{{ p.id }}" {% if v.parent|string == p.id|string %}selected{% endif %}>{{ p.name }}</option>{% endfor %}
+  </select>
+  <p class="helptext">If that device is down, this one is shown as unreachable and sends no email of its own: one outage, one email.</p>
+
+  <label for="down_after">Failed checks in a row before DOWN (optional)</label>
+  <input type="number" id="down_after" name="down_after" min="1" max="20" value="{{ v.down_after }}" placeholder="use the setting">
+  <p class="helptext">A check runs once a minute. Leave blank to use the value under Settings.</p>
+
+  <label for="notes">Notes (optional)</label>
+  <textarea id="notes" name="notes" rows="2" maxlength="500">{{ v.notes }}</textarea>
+
+  <div class="checkbox-row">
+    <input type="checkbox" id="enabled" name="enabled" {% if v.enabled %}checked{% endif %}>
+    <label for="enabled" style="margin:0;">Monitor this device</label>
+  </div>
+
+  <div class="form-actions">
+    <button type="submit" class="btn">{{ 'Save changes' if mode == 'edit' else 'Add device' }}</button>
+    <a class="btn btn-secondary" href="{{ url_for('.device_page', device_id=d.id) if d else url_for('.overview') }}">Cancel</a>
+  </div>
+</form>
+<script>
+  function pmToggle() { document.getElementById('pm-port').style.display = document.getElementById('check_type').value === 'tcp' ? '' : 'none'; }
+  pmToggle();
+</script>
+{% endblock %}

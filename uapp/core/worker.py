@@ -47,7 +47,7 @@ log = logging.getLogger("uapp.worker")
 
 CODE_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))   # /opt/uapp
 HEARTBEAT_EVERY = 5.0
-PRUNE_EVERY = 86400.0
+PRUNE_EVERY = 3600.0           # hourly: routine jobs (a sweep every minute) are only kept a few hours
 
 
 def _env_int(name: str, default: int) -> int:
@@ -270,7 +270,8 @@ class Worker:
                 self._append_log(rj, f"\n=== {state}: {msg} (exit code {rc}) ===\n")
         finally:
             conn.close()
-        log.info("Job #%d %s/%s %s: %s", job["id"], job["plugin"], job["command"], state, msg)
+        (log.debug if job.get("routine") and state == "succeeded" else log.info)(
+            "Job #%d %s/%s %s: %s", job["id"], job["plugin"], job["command"], state, msg)
 
     # ------------------------------------------------------------------ starting queued jobs
 
@@ -359,8 +360,9 @@ class Worker:
             conn.execute("UPDATE jobs SET pid=? WHERE id=?", (proc.pid, job["id"]))
         finally:
             conn.close()
-        log.info("Job #%d started: %s %s (attempt %d/%d, pid %d)", job["id"], job["plugin"], job["command"],
-                 attempt, job["max_attempts"], proc.pid)
+        (log.debug if job.get("routine") else log.info)(
+            "Job #%d started: %s %s (attempt %d/%d, pid %d)", job["id"], job["plugin"], job["command"],
+            attempt, job["max_attempts"], proc.pid)
         return _Running(job, proc, path, self.clock(), pump)
 
     # ------------------------------------------------------------------ shutdown

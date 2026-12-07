@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% block title %}Bulk add{% endblock %}
+{% block content %}
+<h1>Bulk add devices</h1>
+{% set active_tab = "bulk" %}
+{% include "ping_monitor/_subnav.html" %}
+{% if errors %}
+<div class="flash flash-error"><strong>Nothing was added.</strong> Fix these and submit again:
+  <ul style="margin:6px 0 0 18px;">{% for e in errors %}<li>{{ e }}</li>{% endfor %}</ul></div>
+{% endif %}
+<form method="post" class="card">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+  <label for="devices">One device per line (up to {{ max_lines }})</label>
+  <textarea id="devices" name="devices" rows="12" class="mono" placeholder="core-switch, 10.0.0.1&#10;fileserver, 10.0.0.20, tcp:445, core-switch&#10;10.0.0.50">{{ text }}</textarea>
+  <p class="helptext">
+    Format: <span class="mono">name, host [, check [, parent]]</span> separated by commas or tabs.<br>
+    <span class="mono">check</span> is <span class="mono">ping</span> (the default) or <span class="mono">tcp:PORT</span>, for example <span class="mono">tcp:443</span>.<br>
+    <span class="mono">parent</span> is the name of another device (in this list or already added); this one shows as unreachable while that parent is down.<br>
+    A single value on a line is used as both the name and the host. Blank lines and lines starting with <span class="mono">#</span> are ignored.
+    The whole list is added together or not at all.
+  </p>
+  <div class="form-actions"><button type="submit" class="btn">Add these devices</button></div>
+</form>
+{% endblock %}

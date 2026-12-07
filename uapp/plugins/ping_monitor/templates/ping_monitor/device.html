@@ -1,0 +1,45 @@
+{% extends "base.html" %}
+{% from "ping_monitor/_macros.html" import bars %}
+{% block title %}{{ d.name }}{% endblock %}
+{% block content %}
+<h1>{{ d.name }} <span class="badge {{ d.badge }}">{{ d.label }}</span></h1>
+{% set active_tab = "overview" %}
+{% include "ping_monitor/_subnav.html" %}
+
+<div class="card">
+  <p class="mono">{{ d.host }} &middot; {{ d.check }}</p>
+  <p class="helptext">
+    {% if d.parent_name %}Behind <strong>{{ d.parent_name }}</strong> (reported as unreachable, not down, while that device is down).<br>{% endif %}
+    {% if d.held %}In this state for {{ d.held }}.<br>{% endif %}
+    Last checked {{ d.checked }}{% if d.rtt %}, answered in {{ d.rtt }}{% endif %}.
+    {% if d.enabled and d.state in ('down', 'unreachable') and d.last_error %}<br>Last error: {{ d.last_error }}{% endif %}
+    {% if d.down_after %}<br>Goes DOWN after {{ d.down_after }} failed check(s) in a row (this device's own setting).{% endif %}
+  </p>
+  {% if d.notes %}<p style="white-space:pre-wrap;">{{ d.notes }}</p>{% endif %}
+  <div style="margin:10px 0;">{{ bars(strip, 4, 22) }}</div>
+  <p class="helptext">Last 24 hours, 15 minutes per bar, oldest on the left: green all good, amber some failed, red all failed, grey no data.
+    Uptime: <strong>{{ up24 if up24 is not none else '-' }}{% if up24 is not none %}%{% endif %}</strong> over 24 hours,
+    <strong>{{ up30 if up30 is not none else '-' }}{% if up30 is not none %}%{% endif %}</strong> over 30 days.</p>
+  <div style="display:flex; gap:8px; flex-wrap:wrap;">
+    <a class="btn btn-secondary" href="{{ url_for('.device_edit', device_id=d.id) }}">Edit</a>
+    <form method="post" action="{{ url_for('.device_toggle', device_id=d.id) }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <button class="btn btn-secondary" type="submit">{{ 'Pause' if d.enabled else 'Resume' }}</button>
+    </form>
+    <form method="post" action="{{ url_for('.device_delete', device_id=d.id) }}" onsubmit="return confirm('Delete this device and its history?');">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <button class="btn btn-danger" type="submit">Delete</button>
+    </form>
+  </div>
+</div>
+
+<h2>State changes</h2>
+<table>
+  <tr><th>When (UTC)</th><th>Change</th><th>Detail</th></tr>
+  {% for e in events %}
+  <tr><td class="mono">{{ e.when }}</td><td>{{ e.old }} &rarr; <strong>{{ e.new }}</strong></td><td>{{ e.detail }}</td></tr>
+  {% else %}
+  <tr><td colspan="3">No state changes recorded yet.</td></tr>
+  {% endfor %}
+</table>
+{% endblock %}

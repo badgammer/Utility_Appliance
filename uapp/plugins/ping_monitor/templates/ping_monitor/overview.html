@@ -1,0 +1,76 @@
+{% extends "base.html" %}
+{% from "ping_monitor/_macros.html" import bars %}
+{% block title %}Monitor{% endblock %}
+{% block content %}
+<style>
+  .pm-strip { vertical-align: middle; }
+  .pm-counts { display: flex; gap: 14px; flex-wrap: wrap; margin: 6px 0 18px; }
+  .pm-counts .card { margin: 0; padding: 12px 18px; min-width: 110px; }
+  .pm-name { font-weight: 600; }
+</style>
+<h1>Monitor</h1>
+{% set active_tab = "overview" %}
+{% include "ping_monitor/_subnav.html" %}
+
+{% if health.status == 'fail' %}
+  <div class="flash flash-error"><strong>The monitor is not working properly.</strong> {{ health.detail }}</div>
+{% elif health.status == 'warn' and counts.down == 0 %}
+  <p class="helptext">{{ health.detail }}</p>
+{% endif %}
+
+<div class="pm-counts">
+  <div class="card"><div class="stat-value">{{ counts.enabled }}</div><div class="stat-label">monitored</div></div>
+  <div class="card"><div class="stat-value" style="color:var(--ok);">{{ counts.up }}</div><div class="stat-label">up</div></div>
+  <div class="card"><div class="stat-value" style="color:{{ '#ff9b95' if counts.down else 'inherit' }};">{{ counts.down }}</div><div class="stat-label">down</div></div>
+  {% if counts.unreachable %}<div class="card"><div class="stat-value" style="color:var(--warn);">{{ counts.unreachable }}</div><div class="stat-label">unreachable</div></div>{% endif %}
+  {% if counts.paused %}<div class="card"><div class="stat-value">{{ counts.paused }}</div><div class="stat-label">paused</div></div>{% endif %}
+</div>
+
+<form method="post" action="{{ url_for('.sweep_now') }}" style="display:flex; gap:12px; align-items:center; flex-wrap:wrap;">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+  <button type="submit" class="btn btn-secondary btn-small">Run a sweep now</button>
+  <span class="helptext" id="pm-last" style="margin:0;">Last sweep: {{ last_sweep_text }}</span>
+</form>
+
+<table>
+  <tr><th>Device</th><th>Status</th><th>Last 24 hours</th><th>Uptime 24h</th><th>Last check</th></tr>
+  {% for r in rows %}
+  <tr>
+    <td>
+      <a class="pm-name" href="{{ url_for('.device_page', device_id=r.id) }}">{{ r.name }}</a>
+      <div class="helptext mono">{{ r.host }} &middot; {{ r.check }}{% if r.parent_name %} &middot; behind {{ r.parent_name }}{% endif %}</div>
+    </td>
+    <td>
+      <span class="badge {{ r.badge }}">{{ r.label }}</span>
+      {% if r.held %}<div class="helptext">for {{ r.held }}</div>{% endif %}
+      {% if r.state in ('down', 'unreachable') and r.enabled and r.last_error %}<div class="helptext">{{ r.last_error }}</div>{% endif %}
+    </td>
+    <td>{% if r.strip %}{{ bars(r.strip, 4, 14) }}{% else %}<span class="muted">-</span>{% endif %}</td>
+    <td class="mono">{% if r.uptime24 is not none %}{{ r.uptime24 }}%{% else %}-{% endif %}</td>
+    <td class="muted">{{ r.checked }}{% if r.rtt %}<div class="helptext">{{ r.rtt }}</div>{% endif %}</td>
+  </tr>
+  {% else %}
+  <tr><td colspan="5">No devices yet. <a href="{{ url_for('.device_new') }}">Add one</a> or <a href="{{ url_for('.bulk') }}">paste a list</a>.</td></tr>
+  {% endfor %}
+</table>
+<p class="helptext">A device is DOWN after several failed checks in a row (a sweep runs every minute; see Settings). One that sits behind a down parent shows as unreachable and sends no email of its own.</p>
+
+<script>
+// Refresh the "last sweep" age every few seconds, and reload the page when a device changes state or is edited.
+(function () {
+  var sig = {{ signature|tojson }}, last = document.getElementById('pm-last');
+  function age(s) { s = Math.round(s); return s < 90 ? s + 's ago' : Math.round(s / 60) + ' min ago'; }
+  function poll() {
+    fetch({{ url_for('.status_json')|tojson }}, {credentials: 'same-origin', cache: 'no-store'})
+      .then(function (r) { return r.ok ? r.json() : Promise.reject(); })
+      .then(function (d) {
+        if (d.signature !== sig) { location.reload(); return; }
+        if (last) { last.textContent = 'Last sweep: ' + (d.last_sweep_age === null ? 'never' : age(d.last_sweep_age)); }
+        setTimeout(poll, 10000);
+      })
+      .catch(function () { setTimeout(poll, 15000); });
+  }
+  setTimeout(poll, 10000);
+})();
+</script>
+{% endblock %}

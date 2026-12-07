@@ -45,3 +45,19 @@ def isolated_appliance(tmp_path, monkeypatch):
     yield base
     notifications.reset_registry()
     system.CALLS.clear()
+
+
+# ------------------------------------------------------------------ ping-monitor helpers
+@pytest.fixture
+def pm_ctx():
+    """The ping-monitor plugin's context (its private dirs are created on first use, like the real service)."""
+    from uapp.core import plugin_manager
+    return plugin_manager.context("ping-monitor")
+
+
+@pytest.fixture
+def pm_conn(pm_ctx):
+    from uapp.plugins.ping_monitor import db
+    c = db.connect(pm_ctx)
+    yield c
+    c.close()

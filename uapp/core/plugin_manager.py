@@ -35,6 +35,13 @@ MAX_TIMEOUT = 86400
 MAX_RETRIES = 5
 DEFAULT_RETRY_DELAY = 60        # base of the exponential backoff, seconds
 MAX_RETRY_DELAY = 3600
+# Scheduled tasks: `schedule:` (a systemd OnCalendar expression) OR `every:` (a short repeating interval).
+EVERY_RE = re.compile(r"^(\d{1,5})(s|m|h)$")
+MIN_EVERY_SECONDS = 10
+MAX_EVERY_SECONDS = 86400
+# A command's successful runs are hidden from the default Jobs list and deleted after this long when it is
+# declared `routine: true` (high-frequency housekeeping such as a once-a-minute sweep). Failures are never routine.
+ROUTINE_KEEP_HOURS = 6
 PORT_RE = re.compile(r"^\d{1,5}/(tcp|udp)$")
 UNIT_PREFIX = "uapp-plugin-"
 WEB_UNIT = "uapp-web.service"
@@ -128,11 +135,31 @@ def _validate(raw: dict, directory: str) -> list:
     for t in raw.get("tasks") or []:
         if t.get("command") not in cmds:
             problems.append(f"task references unknown command '{t.get('command')}'")
-        if not t.get("schedule"):
-            problems.append("task needs a schedule (systemd OnCalendar value)")
+        has_sched, has_every = bool(t.get("schedule")), "every" in t
+        if has_sched and has_every:
+            problems.append(f"task for '{t.get('command')}': use either schedule or every, not both")
+        elif not has_sched and not has_every:
+            problems.append("task needs a schedule (systemd OnCalendar value) or an every interval such as 60s")
+        elif has_every and every_seconds(t["every"]) is None:
+            problems.append(f"task for '{t.get('command')}': every must look like 30s, 5m or 2h "
+                            f"(between {MIN_EVERY_SECONDS} seconds and 24 hours)")
         if "key" in t and not (isinstance(t["key"], str) and 0 < len(t["key"]) <= 100 and t["key"].isprintable()):
             problems.append(f"task for '{t.get('command')}': key must be a short printable string")
     return problems
+
+
+def every_seconds(value):
+    """'60s' / '5m' / '2h' -> seconds, or None if it is not a valid interval (or out of range)."""
+    m = EVERY_RE.match(str(value).strip()) if isinstance(value, (str, int)) and not isinstance(value, bool) else None
+    if not m:
+        return None
+    n = int(m.group(1)) * {"s": 1, "m": 60, "h": 3600}[m.group(2)]
+    return n if MIN_EVERY_SECONDS <= n <= MAX_EVERY_SECONDS else None
+
+
+def task_schedule_text(task: dict) -> str:
+    """Human text for a task's schedule, for the Plugins page and unit descriptions."""
+    return f"every {task['every']}" if "every" in task else str(task.get("schedule", ""))
 
 
 def _is_int(v, lo, hi) -> bool:
@@ -149,6 +176,10 @@ def _validate_job_options(name: str, spec: dict) -> list:
         out.append(f"command '{name}': retry_delay must be a whole number of seconds from 1 to {MAX_RETRY_DELAY}")
     if "group" in spec and not (isinstance(spec["group"], str) and GROUP_RE.match(spec["group"])):
         out.append(f"command '{name}': group must be lowercase letters, digits, '.', '_' or '-' (max 40 chars)")
+    if "routine" in spec and not isinstance(spec["routine"], bool):
+        out.append(f"command '{name}': routine must be true or false")
+    if "run_as" in spec and spec["run_as"] != "service":
+        out.append(f"command '{name}': run_as can only be 'service' (the unprivileged appliance account)")
     return out
 
 
@@ -160,6 +191,7 @@ def command_options(manifest: "Manifest", command: str) -> dict:
         "retries": int(spec.get("retries", 0)),
         "retry_delay": int(spec.get("retry_delay", DEFAULT_RETRY_DELAY)),
         "group": spec.get("group") or None,
+        "routine": bool(spec.get("routine", False)),
     }
 
 
@@ -349,10 +381,20 @@ NoNewPrivileges=true
 PrivateTmp=true
 """
     delay = int(task.get("random_delay", 0) or 0)
-    timer_lines = [f"OnCalendar={task['schedule']}"]
-    if delay:
-        timer_lines.append(f"RandomizedDelaySec={delay}")
-    timer_lines.append("Persistent=true")
+    if "every" in task:
+        # A repeating interval measured from the last run. OnActiveSec makes the first run happen shortly after
+        # the timer starts (enable, or boot). AccuracySec=1s matters: systemd's default accuracy is a whole MINUTE,
+        # so without it a 60-second timer is allowed to slip and bunch up. No Persistent= here: catching up on
+        # missed runs makes no sense for something that runs every minute.
+        secs = every_seconds(task["every"])
+        timer_lines = ["OnActiveSec=5s", f"OnUnitActiveSec={secs}s", "AccuracySec=1s"]
+        if delay:
+            timer_lines.append(f"RandomizedDelaySec={delay}")
+    else:
+        timer_lines = [f"OnCalendar={task['schedule']}"]
+        if delay:
+            timer_lines.append(f"RandomizedDelaySec={delay}")
+        timer_lines.append("Persistent=true")
     timer = (f"[Unit]\nDescription=Utility appliance plugin {m.id}: schedule for {cmd}\n\n"
              "[Timer]\n" + "\n".join(timer_lines) + "\n\n[Install]\nWantedBy=timers.target\n")
     return base, service, timer

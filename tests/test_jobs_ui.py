@@ -281,9 +281,9 @@ def test_task_key_must_be_a_short_printable_string(demo):
 
 def test_command_options_defaults_and_pa_acme_choices():
     m = pm.get("pa-acme")
-    assert pm.command_options(m, "renew") == {"timeout": 7200, "retries": 0, "retry_delay": 60, "group": "certbot"}
+    assert pm.command_options(m, "renew") == {"timeout": 7200, "retries": 0, "retry_delay": 60, "group": "certbot", "routine": False}
     assert pm.command_options(m, "redeploy")["group"] == "certbot"                  # shares certbot's directory with renew
-    assert pm.command_options(m, "check-expiry") == {"timeout": 300, "retries": 0, "retry_delay": 60, "group": None}
+    assert pm.command_options(m, "check-expiry") == {"timeout": 300, "retries": 0, "retry_delay": 60, "group": None, "routine": False}
     for c in ("renew", "redeploy", "check-expiry"):
         assert pm.command_options(m, c)["retries"] == 0, "pa-acme scripts send their own alerts; no silent retries"
 

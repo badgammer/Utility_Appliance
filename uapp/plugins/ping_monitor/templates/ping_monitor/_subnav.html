@@ -1,0 +1,7 @@
+<nav class="subnav">
+  <a href="{{ url_for('.overview') }}" class="{{ 'active' if active_tab == 'overview' }}">Overview</a>
+  <a href="{{ url_for('.device_new') }}" class="{{ 'active' if active_tab == 'new' }}">Add device</a>
+  <a href="{{ url_for('.bulk') }}" class="{{ 'active' if active_tab == 'bulk' }}">Bulk add</a>
+  <a href="{{ url_for('.settings') }}" class="{{ 'active' if active_tab == 'settings' }}">Settings</a>
+  <a href="{{ url_for('logs', source='ping-monitor') }}">Log</a>
+</nav>

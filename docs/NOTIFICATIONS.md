@@ -47,6 +47,16 @@ uappctl notify test
 uappctl notify event <plugin-id>.<event> --key <subject> --detail "text"     # always exits 0
 ```
 
+## ping-monitor alerts
+
+| Alert | When it fires | Default |
+|---|---|---|
+| `ping-monitor.device_down` | A device failed its checks several sweeps in a row (default 3, one sweep a minute) and its parent, if any, is not down. Sent once per outage, retried every 5 minutes if it could not be sent, dropped after 24 hours. | on |
+| `ping-monitor.device_up` | A device that was reported down has answered for several sweeps in a row. Only sent if the DOWN email was. | on |
+| `ping-monitor.monitor_error` | The appliance itself cannot run checks (for example it is not allowed to send ICMP). Once per problem, then at most every 6 hours. | on |
+
+A device behind a down parent is shown as unreachable and sends nothing of its own. Details: `docs/PING-MONITOR.md`.
+
 ## pa-acme alerts
 
 | Alert | When it fires | Default |

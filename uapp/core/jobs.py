@@ -22,6 +22,11 @@ the web UI try at the same instant. Jobs without a key never collide.
 STATES. queued -> running -> succeeded | failed | cancelled | timeout. A failed or timed-out job with attempts
 left goes back to `queued` with a later not_before (exponential backoff) instead of finishing.
 
+ROUTINE JOBS. A command declared `routine: true` in its manifest is high-frequency housekeeping (the ping monitor's
+once-a-minute sweep). Its SUCCESSFUL runs are hidden from the default Jobs list and deleted after ROUTINE_KEEP_HOURS,
+so they cannot bury the jobs a person cares about; its failures, timeouts and cancellations are shown and kept like
+any other job's.
+
 ROOT NEVER OPENS THIS DATABASE. A SQLite file created by root is root-owned and unwritable by the service
 account, which is the same bug class that once took the web UI down (see yamlstore). connect() refuses to run as
 root outside the test fake, and `uappctl jobs ...` calls drop_privileges() first so `sudo uappctl jobs list`
@@ -69,7 +74,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     pid           INTEGER,
     cancel_requested INTEGER NOT NULL DEFAULT 0,
     message       TEXT NOT NULL DEFAULT '',
-    retry_of      INTEGER
+    retry_of      INTEGER,
+    routine       INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS jobs_state ON jobs(state, not_before);
 CREATE INDEX IF NOT EXISTS jobs_finished ON jobs(finished_at);
@@ -77,6 +83,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS jobs_one_active_per_key ON jobs(plugin, key)
     WHERE key IS NOT NULL AND state IN ('queued', 'running');
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
 """
+
+
+# Bumped when the schema changes; _migrate() brings an older database (an appliance upgraded in place) up to date.
+SCHEMA_VERSION = 2
 
 
 class JobError(Exception):
@@ -129,6 +139,7 @@ def connect() -> sqlite3.Connection:
         conn.execute("PRAGMA busy_timeout = 10000")
         conn.execute("PRAGMA journal_mode = WAL")
         conn.executescript(SCHEMA)
+        _migrate(conn)
     except sqlite3.Error as exc:
         raise JobError(f"Cannot open the job queue {db}: {exc}") from exc
     if new:
@@ -137,6 +148,21 @@ def connect() -> sqlite3.Connection:
         except OSError:
             pass
     return conn
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Idempotent upgrade of a database created by an older version. CREATE TABLE IF NOT EXISTS does not add a
+    column to a table that already exists, so every column added after Phase 1 is added here."""
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(jobs)")}
+    if "routine" not in cols:
+        try:
+            conn.execute("ALTER TABLE jobs ADD COLUMN routine INTEGER NOT NULL DEFAULT 0")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column" not in str(exc).lower():          # another process migrated it a moment ago
+                raise
+    conn.execute("INSERT INTO meta (k, v) VALUES ('schema_version', ?) "
+                 "ON CONFLICT(k) DO UPDATE SET v=excluded.v WHERE CAST(v AS INTEGER) < CAST(excluded.v AS INTEGER)",
+                 (str(SCHEMA_VERSION),))
 
 
 def logs_dir() -> str:
@@ -206,10 +232,10 @@ def enqueue(plugin: str, command: str, args: list = None, key: str = None, *, so
         try:
             cur = conn.execute(
                 "INSERT INTO jobs (plugin, command, args, key, state, source, requested_by, grp, timeout_s, "
-                "max_attempts, retry_delay_s, created_at, not_before, retry_of) "
-                "VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "max_attempts, retry_delay_s, created_at, not_before, retry_of, routine) "
+                "VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (plugin, command, json.dumps(argv), key, source[:30], (requested_by or "")[:60], opts["group"],
-                 opts["timeout"], 1 + opts["retries"], opts["retry_delay"], t, t, retry_of))
+                 opts["timeout"], 1 + opts["retries"], opts["retry_delay"], t, t, retry_of, int(opts["routine"])))
         except sqlite3.IntegrityError:
             row = conn.execute("SELECT id, state FROM jobs WHERE plugin=? AND key=? AND state IN ('queued','running')",
                                (plugin, key)).fetchone()
@@ -257,6 +283,7 @@ def _row(r) -> dict:
         d["args"] = []
     d["active"] = d["state"] in ACTIVE_STATES
     d["cancel_requested"] = bool(d["cancel_requested"])
+    d["routine"] = bool(d.get("routine", 0))
     return d
 
 
@@ -269,9 +296,16 @@ def get(job_id: int):
         conn.close()
 
 
-def list_jobs(plugin: str = None, state: str = None, limit: int = 100) -> list:
-    """Active jobs first (running, then queued, oldest first), then finished jobs newest first."""
+# A routine job is "uninteresting" while it is queued, running or succeeded; a failure, timeout or cancel is not.
+_ROUTINE_QUIET = "(routine = 1 AND state IN ('queued', 'running', 'succeeded'))"
+
+
+def list_jobs(plugin: str = None, state: str = None, limit: int = 100, include_routine: bool = True) -> list:
+    """Active jobs first (running, then queued, oldest first), then finished jobs newest first.
+    include_routine=False hides the quiet side of routine jobs (see the module docstring)."""
     where, params = [], []
+    if not include_routine:
+        where.append(f"NOT {_ROUTINE_QUIET}")
     if plugin:
         where.append("plugin = ?")
         params.append(plugin)
@@ -292,15 +326,19 @@ def list_jobs(plugin: str = None, state: str = None, limit: int = 100) -> list:
 
 
 def summary() -> dict:
-    """{'queued': n, 'running': n, 'signature': str} -- cheap change detector for the Jobs page poll."""
+    """{'queued': n, 'running': n, 'signature': str}. queued/running count EVERY job (the banner needs them);
+    the signature is a cheap change detector for the Jobs page poll and ignores the quiet side of routine jobs,
+    otherwise a once-a-minute sweep would reload the page every minute."""
     conn = connect()
     try:
-        rows = conn.execute("SELECT state, COUNT(*) AS n, MAX(id) AS last_id FROM jobs GROUP BY state").fetchall()
+        rows = conn.execute("SELECT state, COUNT(*) AS n FROM jobs GROUP BY state").fetchall()
         by = {r["state"]: r["n"] for r in rows}
-        last = max([r["last_id"] or 0 for r in rows] + [0])
-        done = conn.execute("SELECT COALESCE(MAX(finished_at), 0) AS f FROM jobs").fetchone()["f"]
+        sig = conn.execute(f"SELECT COALESCE(MAX(id), 0) AS last, COALESCE(MAX(finished_at), 0) AS done, "
+                           f"COUNT(CASE WHEN state='queued' THEN 1 END) AS q, "
+                           f"COUNT(CASE WHEN state='running' THEN 1 END) AS r "
+                           f"FROM jobs WHERE NOT {_ROUTINE_QUIET}").fetchone()
         return {"queued": by.get("queued", 0), "running": by.get("running", 0),
-                "signature": f"{last}:{by.get('queued', 0)}:{by.get('running', 0)}:{done}"}
+                "signature": f"{sig['last']}:{sig['q']}:{sig['r']}:{sig['done']}"}
     finally:
         conn.close()
 
@@ -401,14 +439,18 @@ def queue_health() -> dict:
                 "error": str(exc)}
 
 
-def prune(keep_days: int = 30) -> int:
-    """Delete finished jobs (and their output files) older than keep_days. Returns the number removed."""
-    cutoff = now() - keep_days * 86400
+def prune(keep_days: int = 30, routine_keep_hours: float = None) -> int:
+    """Delete finished jobs (and their output files) older than keep_days, and SUCCESSFUL routine jobs older than
+    routine_keep_hours (default plugin_manager.ROUTINE_KEEP_HOURS). Returns the number removed."""
+    from uapp.core import plugin_manager as pm
+    t = now()
+    cutoff = t - keep_days * 86400
+    routine_cutoff = t - (routine_keep_hours if routine_keep_hours is not None else pm.ROUTINE_KEEP_HOURS) * 3600
     conn = connect()
     try:
         ids = [r["id"] for r in conn.execute(
-            "SELECT id FROM jobs WHERE state IN ('succeeded','failed','cancelled','timeout') AND finished_at < ?",
-            (cutoff,)).fetchall()]
+            "SELECT id FROM jobs WHERE (state IN ('succeeded','failed','cancelled','timeout') AND finished_at < ?) "
+            "OR (routine = 1 AND state = 'succeeded' AND finished_at < ?)", (cutoff, routine_cutoff)).fetchall()]
         if ids:
             conn.executemany("DELETE FROM jobs WHERE id=?", [(i,) for i in ids])
     finally:

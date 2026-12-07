@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block title %}Monitor settings{% endblock %}
+{% block content %}
+<h1>Monitor settings</h1>
+{% set active_tab = "settings" %}
+{% include "ping_monitor/_subnav.html" %}
+<form method="post" class="card">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+  {% for key, (lo, hi, typ, label) in limits.items() %}
+  <label for="{{ key }}">{{ label }}</label>
+  <input type="number" id="{{ key }}" name="{{ key }}" min="{{ lo }}" max="{{ hi }}" {% if key == 'probe_timeout' %}step="0.5"{% endif %} value="{{ cfg[key] }}">
+  {% endfor %}
+  <p class="helptext">
+    A sweep runs every minute. <strong>Failed checks before DOWN</strong> times one minute is how long a device must be silent before
+    anyone is emailed; <strong>Good checks before recovered</strong> is the same idea for coming back.
+    Each device can override the first one on its own page. Settings apply from the next sweep.
+  </p>
+  <div class="form-actions"><button type="submit" class="btn">Save settings</button></div>
+</form>
+{% endblock %}

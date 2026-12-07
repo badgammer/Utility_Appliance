@@ -8,7 +8,8 @@ uappctl: the appliance console.
     uappctl plugin uninstall <id> [--purge --yes]
     uappctl plugin status [<id>]      health check
     uappctl plugin refresh-units      re-render every enabled plugin's timers (after updating the code)
-    uappctl run <id> <command> [args]   run a plugin command right now, in this terminal
+    uappctl run <id> <command> [args]   run a plugin command right now, in this terminal (as the service account
+                                      when the command's manifest says run_as: service)
     uappctl jobs list|show|cancel|retry|enqueue|status|worker   the job queue (timers and the web UI use it)
     uappctl webcert status|rollback   the appliance's own web UI certificate
     uappctl notify test | event ...   exercise the email sender
@@ -311,12 +312,30 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _needs_service_account(args) -> bool:
+    """Commands that read or write the appliance's own databases run as the service account, even under sudo:
+    `jobs ...`, `plugin status` (it asks plugins for their health, which may open their databases), and any plugin
+    command that declares `run_as: service` in its manifest."""
+    if args.cmd == "jobs":
+        return True
+    if args.cmd == "plugin" and getattr(args, "plugin_cmd", "") == "status":
+        return True
+    if args.cmd == "run":
+        from uapp.core import plugin_manager as pm
+        try:
+            return (pm.get(args.plugin).commands.get(args.command) or {}).get("run_as") == "service"
+        except pm.PluginError:
+            return False
+    return False
+
+
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     if args.dry_run:
         os.environ["UAPP_DRY_RUN"] = "1"
-    if args.cmd == "jobs":
-        # Before anything else touches a file: the queue must only ever be opened by the service account.
+    if _needs_service_account(args):
+        # Before anything else touches a file: databases and status files must only ever be opened by the service
+        # account, or root would create them root-owned and the web UI and worker could no longer write them.
         from uapp.core import jobs as _jobs
         try:
             _jobs.drop_privileges()

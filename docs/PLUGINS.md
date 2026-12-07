@@ -39,6 +39,8 @@ commands:                   # things `uappctl run <id> <command> [args]` can do.
   sweep:  {entry: ".jobs:sweep"}        # python: def sweep(ctx, argv) -> int
   report:                               # script path relative to the plugin dir (cannot escape it)
     exec: scripts/report.sh
+    run_as: service         # `uappctl run` drops root first (see "Databases" below). Only 'service' is accepted
+    routine: true           # high-frequency housekeeping: successful runs are hidden from the Jobs page and kept 6 hours
     timeout: 600            # seconds a job may run before the worker stops it (default 3600, max 86400)
     retries: 2              # extra attempts after a failure or timeout (default 0, max 5)
     retry_delay: 30         # base of the exponential backoff in seconds: 30s, then 60s, ... (default 60, max 3600)
@@ -46,10 +48,17 @@ commands:                   # things `uappctl run <id> <command> [args]` can do.
 
 tasks:                      # commands that run on a schedule (systemd timer -> a job in the queue)
   - command: sweep
-    schedule: "*:0/1"       # systemd OnCalendar expression
-    random_delay: 30        # optional RandomizedDelaySec
+    every: 60s              # EITHER a repeating interval (30s, 5m, 2h; 10 seconds to 24 hours) ...
     key: sweep-all          # optional; the job's key, default is the command name (see "Background work" below)
+  - command: report
+    schedule: "*-*-* 03:30" # ... OR a systemd OnCalendar expression (never both)
+    random_delay: 30        # optional RandomizedDelaySec
 ```
+
+`every` counts from the last run (`OnUnitActiveSec`) and sets `AccuracySec=1s`; systemd's default accuracy is a whole
+minute, which would let a 60-second timer slip and bunch up. It has no catch-up after downtime (that makes no sense for
+something that runs every minute); `schedule` timers do catch up (`Persistent=true`). Each tick starts one short Python
+process that queues the job, so keep `every` as long as the work allows.
 
 Relative references starting with `.` resolve inside the plugin package. Invalid manifests are skipped
 and listed on the Plugins page and in `uappctl plugin list`; one bad plugin never hides the others.
@@ -98,6 +107,23 @@ Open only your own `ctx` paths. See the trust model in `ARCHITECTURE.md`.
   (`from uapp.core.web.security import check_csrf`).
 - Never hard-code `/p/<id>/` in JavaScript; use `url_for` (see `domain_form.html` for the pattern).
 - A plugin whose web module raises on import is skipped and shown as "failed to load".
+
+## Databases (and why root must never create them)
+
+A plugin that keeps a SQLite database should put it in `ctx.var_dir` and open it **only as the service account**. The
+`install()`, `enable()` and `upgrade()` hooks run as root, and a file created by root is root-owned: the web UI and the
+next job (both the service account) could no longer write it. So those hooks must not touch the database, and your commands
+that do should say `run_as: service`, which makes `uappctl run` (and `sudo uappctl run`) drop to the service account first.
+Also refuse to run as root inside the code (`ping_monitor/db.py` is a worked example), create the file lazily on first use,
+and never follow a symbolic link.
+
+## Routine jobs
+
+`routine: true` is for something that runs every minute or so. Its successful runs would otherwise bury the jobs people care
+about, so they are hidden from the Jobs page (tick **Show routine jobs** to see them), do not make the page reload, are kept
+6 hours instead of 30 days, and are logged at debug level. A routine job that fails, times out or is cancelled is shown and
+kept like any other. Make such a command exit non-zero **rarely**: for a permanent problem, report it once (and again at
+most hourly) rather than failing 1440 jobs a day. `ping-monitor` shows how.
 
 ## Alerts
 

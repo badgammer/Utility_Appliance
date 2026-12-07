@@ -1,0 +1,53 @@
+id: ping-monitor
+name: Device Up/Down Monitor
+version: 1.0.0
+api_version: 1
+description: >
+  Watches devices (ICMP ping or a TCP port) once a minute, shows which are up or down, and emails you when one goes
+  down or comes back. A device behind another device (a parent) is reported as unreachable, not down, while the
+  parent is down, so one outage is one email.
+
+# Pure Python: nothing to install, nothing to open in the firewall (it only makes outbound checks).
+ports: []
+
+web: ".web:bp"
+nav:
+  label: Monitor
+  endpoint: ping_monitor.overview
+
+events:
+  device_down:
+    label: A device went down
+    subject: Device DOWN
+    default: true
+    key_label: Device
+  device_up:
+    label: A device that was down is answering again
+    subject: Device recovered
+    default: true
+    key_label: Device
+  monitor_error:
+    label: The monitor itself cannot run its checks (for example ICMP is not permitted)
+    subject: Monitor problem
+    default: true
+    min_hours: 6
+    key_label: Monitor
+
+# routine: a sweep every minute is housekeeping, so its successful runs are hidden from the Jobs page and kept only a
+#   few hours; a failed sweep is shown and kept like any other job.
+# run_as: service: `uappctl run ping-monitor ...` drops root first, because these commands open the plugin's database
+#   and a database created by root could not be written by the web UI or the next sweep.
+commands:
+  sweep:
+    entry: ".sweep:command"            # [--dry-run]
+    timeout: 300
+    routine: true
+    run_as: service
+  status:
+    entry: ".sweep:status_command"
+    run_as: service
+
+tasks:
+  - command: sweep
+    every: 60s
+    key: sweep                         # the same key as the "Run a sweep now" button: never two at once

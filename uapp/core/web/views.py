@@ -156,7 +156,7 @@ def register(app):
                 "installed_version": state.get(pid, {}).get("version", ""),
                 "health": plugin_manager.safe_health(m) if enabled else None,
                 "load_error": app.config["PLUGIN_LOAD_ERRORS"].get(pid),
-                "tasks": [f"{t['command']} ({t['schedule']})" for t in m.tasks],
+                "tasks": [f"{t['command']} ({plugin_manager.task_schedule_text(t)})" for t in m.tasks],
             })
         st = plugin_action.get_status()
         running = plugin_action.is_running()
@@ -201,17 +201,19 @@ def register(app):
     def jobs_page():
         plugin = request.args.get("plugin") or None
         state = request.args.get("state") or None
+        show_routine = request.args.get("routine") == "1"
         if state and state not in JOB_STATES:
             abort(400)
         if plugin and plugin not in plugin_manager.discover():
             abort(400)
         error, rows, worker = "", [], None
         try:
-            rows = jobs.list_jobs(plugin=plugin, state=state, limit=100)
+            rows = jobs.list_jobs(plugin=plugin, state=state, limit=100, include_routine=show_routine)
             worker = jobs.worker_status()
         except jobs.JobError as exc:
             error = str(exc)
         return render_template("jobs.html", rows=rows, worker=worker, error=error, plugin=plugin, state=state,
+                               show_routine=show_routine,
                                states=JOB_STATES, plugins=sorted(plugin_manager.discover()))
 
     @app.route("/jobs/summary")

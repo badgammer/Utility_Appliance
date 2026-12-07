@@ -184,14 +184,16 @@ def test_retries_back_off_exponentially_and_then_succeed(worker, clock):
     t0 = clock()
     drive(worker, lambda: state(jid) == "queued" and jobs.get(jid)["attempt"] == 1)
     j = jobs.get(jid)
-    assert j["not_before"] == pytest.approx(t0 + 10, abs=0.5)      # delay 10 * 2^0
+    # delay 10 * 2^0, measured from when THIS attempt started (a real subprocess takes a variable time to run)
+    assert 10 <= j["not_before"] - j["started_at"] <= 25 and j["not_before"] >= t0 + 10
     assert "Attempt 1 of 3; retrying in 10s" in j["message"] and j["exit_code"] == 1
     for _ in range(5):                                             # waiting: nothing starts before not_before
         worker.tick()
     assert jobs.get(jid)["attempt"] == 1 and not worker.running
     clock.advance(11)
     drive(worker, lambda: state(jid) == "queued" and jobs.get(jid)["attempt"] == 2)
-    assert jobs.get(jid)["not_before"] == pytest.approx(clock() + 20, abs=0.5)      # delay 10 * 2^1
+    j2 = jobs.get(jid)
+    assert 20 <= j2["not_before"] - j2["started_at"] <= 35                          # delay 10 * 2^1, from this attempt's start
     clock.advance(21)
     drive(worker, lambda: state(jid) == "succeeded")
     j = jobs.get(jid)

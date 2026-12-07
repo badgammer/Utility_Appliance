@@ -179,7 +179,14 @@ and a restart killed them. The job worker (below) removed that.
   again. A banner on every page says when the worker is not running (it writes a heartbeat every 5 seconds) or is paused,
   because queued work would otherwise wait silently. Finished jobs and their output are kept 30 days.
 
-Not built yet (Phase 2): a manifest `every: 60s` schedule for short intervals such as the ping monitor.
+- **`every:` schedules and routine jobs (Phase 2).** A manifest task can say `every: 60s` instead of an OnCalendar
+  `schedule:`; the timer uses `OnActiveSec` + `OnUnitActiveSec` + `AccuracySec=1s` (see PLUGINS.md). A command can be
+  `routine: true`: its successful runs are hidden from the Jobs page, ignored by the page's change detector, logged at debug
+  level and deleted after 6 hours (the worker prunes hourly). Failures are never routine. The `jobs.db` schema gained a
+  `routine` column; `jobs.connect()` runs an idempotent migration, so an appliance upgraded in place keeps its history.
+- **`run_as: service`.** `uappctl run <plugin> <command>` for a command that declares it, `uappctl plugin status` and
+  `uappctl jobs ...` drop to the service account before touching anything, so `sudo uappctl ...` can never create a
+  root-owned database or status file.
 
 ## File ownership (why root-run commands cannot lock the web UI out)
 
@@ -198,7 +205,10 @@ startup once (uninstalling a plugin rewrote `plugins.yaml` as root). Two defence
 
 - The worker polls once a second, so a queued job starts up to a second later, and the Jobs page refreshes every few
   seconds. Fine for renewals and probes, not a real-time system.
-- One worker process, 2 concurrent jobs. There is no priority or per-plugin concurrency limit yet.
+- One worker process, 2 concurrent jobs. There is no priority or per-plugin concurrency limit yet, so two long jobs
+  at once delay the monitor's once-a-minute sweep until one finishes (its health says so after 3 minutes).
+- Log files (`/var/log/uapp/uapp.log` and `plugins/*.log`) are not rotated. The monitor writes only state changes and
+  problems, and the worker logs routine jobs at debug level, to keep that slow, but add a logrotate rule for long-lived hosts.
 - A job interrupted by a worker restart is not retried automatically (on purpose, see above).
 - The web UI enables, disables and upgrades built-in plugins by the same pattern as System Updates (see
   "Enabling a plugin from the web UI" above). `uapp-plugin-action.service` does not set `UAPP_PLUGIN_PATH`,
@@ -210,6 +220,6 @@ startup once (uninstalling a plugin rewrote `plugins.yaml` as root). Two defence
 ## Roadmap
 
 1. **Phase 1 (done):** worker service, SQLite job queue, retries and timeouts, Jobs page.
-2. **Phase 2:** `ping-monitor` (scheduler, alert events, per-plugin SQLite state, dashboard widget).
+2. **Phase 2 (done):** `ping-monitor` (`every:` schedules, alert events, per-plugin SQLite state, dashboard widget). See PING-MONITOR.md.
 3. **Phase 3:** `smtp-relay` (long-running daemon unit, declared ports, shares the Microsoft 365 app registration with core alerts).
 4. **Phase 4:** `hyperv-dashboard` (token-authenticated ingest API for node collectors).

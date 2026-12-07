@@ -23,6 +23,10 @@
     <option value="">all</option>
     {% for s in states %}<option value="{{ s }}" {% if s == state %}selected{% endif %}>{{ s }}</option>{% endfor %}
   </select>
+  <span class="checkbox-row" style="margin:0 0 0 12px;">
+    <input type="checkbox" id="routine" name="routine" value="1" {% if show_routine %}checked{% endif %} onchange="this.form.submit()">
+    <label for="routine" style="margin:0;">Show routine jobs</label>
+  </span>
   <noscript><button class="btn btn-secondary btn-small" type="submit">Filter</button></noscript>
 </form>
 
@@ -46,7 +50,8 @@
   <tr><td colspan="5">No jobs{% if plugin or state %} match this filter{% endif %}.</td></tr>
   {% endfor %}
 </table>
-<p class="helptext">Finished jobs and their output are kept for 30 days. Console: <span class="mono">sudo uappctl jobs list</span></p>
+<p class="helptext">Routine jobs (such as a monitor's once-a-minute sweep) are hidden while they succeed and are kept only a few hours; when one fails it is shown here like any other job.
+Finished jobs and their output are kept for 30 days. Console: <span class="mono">sudo uappctl jobs list</span></p>
 
 <script>
 // Reload when something changes (a job started, finished or was queued). Errors while the web UI restarts are ignored.
