@@ -64,7 +64,26 @@ def hello(ctx, argv):
     with open(os.environ["T_DEMO_LOG"], "a") as f:
         f.write(json.dumps(["hello", argv]) + "\\n")
     return 3 if "--fail" in argv else 0
+
+def stubborn(ctx, argv):
+    import signal, time
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)      # the job's MAIN process ignores SIGTERM
+    print("ignoring SIGTERM", flush=True)
+    time.sleep(31.37)
+    return 0
 '''
+
+
+# Scripts the job-queue tests run for real (through the worker, as a separate process group).
+JOB_SCRIPTS = {
+    "sleep.sh": 'echo "sleeping $1"; sleep "${1:-30}"; echo "slept"\n',
+    "echo.sh": 'echo "job=$UAPP_JOB_ID args=[$*] n=$#"\nfor a in "$@"; do echo "arg:<$a>"; done\nexit ${T_DEMO_EXIT:-0}\n',
+    "exit.sh": 'echo "about to exit with $1"; exit "${1:-1}"\n',
+    "flaky.sh": ('n=$(cat "$T_DEMO_COUNTER" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "$T_DEMO_COUNTER"\n'
+                 'echo "flaky run $n"; if [ "$n" -le "${1:-2}" ]; then exit 1; fi; echo "flaky ok"\n'),
+    "stubborn.sh": 'trap "" TERM\necho "ignoring SIGTERM"\nsleep 31.37\n',
+    "noisy.sh": 'yes "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"\n',
+}
 
 
 def make_plugin(root, pkg="t_demo", manifest_over=None, web=True, drop=()):
@@ -84,6 +103,10 @@ def make_plugin(root, pkg="t_demo", manifest_over=None, web=True, drop=()):
     sh = d / "scripts" / "hi.sh"
     sh.write_text('#!/bin/bash\necho "hi from $UAPP_PLUGIN_ID $1"\nexit ${2:-0}\n')
     sh.chmod(0o755)
+    for name, body in JOB_SCRIPTS.items():
+        f = d / "scripts" / name
+        f.write_text("#!/bin/bash\n" + body)
+        f.chmod(0o755)
     return m
 
 

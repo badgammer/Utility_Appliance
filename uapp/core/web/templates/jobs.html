@@ -1,0 +1,67 @@
+{% extends "base.html" %}
+{% block title %}Jobs{% endblock %}
+{% block content %}
+<h1>Jobs</h1>
+<p class="subtitle">Everything the appliance runs in the background: scheduled tasks, renewals and redeploys started from the web UI. A worker service runs them one after another under each plugin's own rules (timeout, retries, one at a time per group).</p>
+
+{% if error %}<div class="flash flash-error">{{ error }}</div>{% endif %}
+{% if worker %}
+<p class="helptext">Worker:
+  {% if worker.alive %}<span class="badge badge-ok">running</span> (heartbeat {{ worker.age|int }}s ago, pid {{ worker.pid }})
+  {% else %}<span class="badge badge-err">not running</span>{% endif %}
+</p>
+{% endif %}
+
+<form method="get" class="filters">
+  <label for="plugin" style="margin:0;">Plugin</label>
+  <select id="plugin" name="plugin" onchange="this.form.submit()">
+    <option value="">all</option>
+    {% for p in plugins %}<option value="{{ p }}" {% if p == plugin %}selected{% endif %}>{{ p }}</option>{% endfor %}
+  </select>
+  <label for="state" style="margin:0;">State</label>
+  <select id="state" name="state" onchange="this.form.submit()">
+    <option value="">all</option>
+    {% for s in states %}<option value="{{ s }}" {% if s == state %}selected{% endif %}>{{ s }}</option>{% endfor %}
+  </select>
+  <noscript><button class="btn btn-secondary btn-small" type="submit">Filter</button></noscript>
+</form>
+
+<table>
+  <tr><th>#</th><th>Job</th><th>State</th><th>Started</th><th>Result</th></tr>
+  {% for j in rows %}
+  <tr>
+    <td><a href="{{ url_for('job_detail', job_id=j.id) }}">#{{ j.id }}</a></td>
+    <td>
+      <strong>{{ j.plugin }}</strong> <span class="mono">{{ j.command }}{% if j.args %} {{ j.args|join(' ') }}{% endif %}</span>
+      <div class="helptext">{% if j.key %}key <span class="mono">{{ j.key }}</span> &middot; {% endif %}{{ j.source }}{% if j.requested_by %} by {{ j.requested_by }}{% endif %}</div>
+    </td>
+    <td>
+      <span class="state state-{{ j.state }}">{{ j.state }}</span>
+      {% if j.attempt > 1 or (j.state == 'queued' and j.attempt >= 1) %}<div class="helptext">attempt {{ j.attempt }} of {{ j.max_attempts }}</div>{% endif %}
+    </td>
+    <td class="mono muted">{% if j.started_at %}{{ j.started_at|datetime }}{% else %}-{% endif %}</td>
+    <td>{{ j.message }}</td>
+  </tr>
+  {% else %}
+  <tr><td colspan="5">No jobs{% if plugin or state %} match this filter{% endif %}.</td></tr>
+  {% endfor %}
+</table>
+<p class="helptext">Finished jobs and their output are kept for 30 days. Console: <span class="mono">sudo uappctl jobs list</span></p>
+
+<script>
+// Reload when something changes (a job started, finished or was queued). Errors while the web UI restarts are ignored.
+(function () {
+  var last = null;
+  function poll() {
+    fetch({{ url_for('jobs_summary')|tojson }}, {credentials: 'same-origin', cache: 'no-store'})
+      .then(function (r) { return r.ok ? r.json() : Promise.reject(); })
+      .then(function (d) {
+        if (last !== null && d.signature !== last) { location.reload(); return; }
+        last = d.signature; setTimeout(poll, 4000);
+      })
+      .catch(function () { setTimeout(poll, 6000); });
+  }
+  poll();
+})();
+</script>
+{% endblock %}

@@ -1,0 +1,37 @@
+[Unit]
+Description=Utility Appliance job worker (runs scheduled and queued plugin commands)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=uapp
+Group=uapp
+WorkingDirectory=/opt/uapp
+Environment=PYTHONPATH=/opt/uapp
+Environment=UAPP_HOME=/opt/uapp
+Environment=PYTHONDONTWRITEBYTECODE=1
+# Same reason as uapp-web.service: the service account's home is the read-only code directory.
+Environment=HOME=/var/lib/uapp
+ExecStart=/opt/uapp/venv/bin/python -m uapp jobs worker
+Restart=always
+RestartSec=5
+
+# A separate service on purpose: restarting the web UI (which applying a new web certificate does) must never
+# kill a renewal that is in progress. Jobs run in their own process groups below this process.
+#
+# On stop the worker gets SIGTERM and (KillMode=mixed) ONLY the worker gets it first: it stops starting jobs and
+# lets running ones finish for up to UAPP_WORKER_GRACE seconds (default 60). Anything still running after that is
+# stopped and recorded as interrupted. systemd's own stop timeout must therefore be longer than that.
+KillMode=mixed
+TimeoutStopSec=120
+
+# The same sandbox the per-plugin timer units had. No sudo is needed by anything a job does, so
+# NoNewPrivileges can stay on here (unlike the web unit).
+ProtectSystem=strict
+ReadWritePaths=/etc/uapp /var/lib/uapp /var/log/uapp /run/uapp
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

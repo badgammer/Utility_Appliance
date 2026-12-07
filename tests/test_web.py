@@ -11,6 +11,7 @@ from uapp.core import notifications, paths, plugin_manager as pm
 from uapp.core.web import create_app
 from plugin_factory import forget, make_plugin
 from fakes import FakeSMTP
+from qhelp import all_jobs, clear_queue, last_job
 
 PW = "correct-horse-battery"
 
@@ -233,11 +234,8 @@ def test_system_page_renders_without_systemd(make_client):
 @pytest.fixture
 def acme(make_client, monkeypatch):
     enable("pa-acme")
-    started = []
-    import uapp.plugins.pa_acme.web as web
-    monkeypatch.setattr(web.jobs, "start_background", lambda pid, lock, argv, env=None: started.append((pid, lock, argv)))
     app, c = make_client()
-    return c, started
+    return c, all_jobs
 
 
 def post(c, path, **data):
@@ -293,14 +291,22 @@ def test_acme_provider_domain_flow(acme):
     r = post(c, "/deploy-providers/fw1/delete")
     assert b"still used by domain" in r.data
     assert b"vpn.example.com" in c.get("/p/pa-acme/domains").data
-    # renew buttons enqueue the real scripts under per-domain lock names
+    # the renew buttons put a job in the REAL queue, keyed per domain; the worker (not the web process) runs it
     r = post(c, "/domains/vpn.example.com/renew")
-    assert started[-1][1] == "renew-vpn.example.com" and started[-1][2][0].endswith("scripts/acme-renew.sh")
-    assert started[-1][2][1:] == ["vpn.example.com"]
+    assert b"queued" in r.data and b"job #" in r.data
+    j = last_job()
+    assert (j["plugin"], j["command"], j["key"], j["args"], j["state"], j["source"]) == \
+        ("pa-acme", "renew", "renew-vpn.example.com", ["vpn.example.com"], "queued", "web")
+    assert j["requested_by"] == "admin" and j["grp"] == "certbot" and j["timeout_s"] == 7200
+    r = post(c, "/domains/vpn.example.com/renew", force="on")               # same work again while it is still queued
+    assert b"already in progress" in r.data and len(started()) == 1      # the route refuses a duplicate
+    clear_queue()
     r = post(c, "/domains/vpn.example.com/renew", force="on")
-    assert started[-1][2][1:] == ["vpn.example.com", "--force"]
+    assert last_job()["args"] == ["vpn.example.com", "--force"]
+    clear_queue()
     post(c, "/renew-now")
-    assert started[-1][1] == "renew-ALL" and started[-1][2][1:] == []
+    j = last_job()
+    assert j["key"] == "renew-ALL" and j["args"] == [] and j["command"] == "renew"
     assert post(c, "/domains/nope.example.com/renew").status_code == 404
 
 
@@ -312,11 +318,11 @@ def test_acme_renew_refused_while_busy(acme):
     config.upsert_domain(cfg, "a.example.com", {"name": "a.example.com", "dns_provider": "x", "cert_name_prefix": "p",
                                                 "deploy_targets": []})
     config.save_config(cfg)
-    open(os.path.join(jobs._dir("pa-acme"), "renew-ALL.lock"), "w").write("1")
+    assert jobs.enqueue("pa-acme", "renew", [], "renew-ALL")[0]             # "all domains" is queued/running
     r = post(c, "/domains/a.example.com/renew")
-    assert b"already in progress" in r.data and started == []
+    assert b"already in progress" in r.data and len(started()) == 1
     r = post(c, "/renew-now")
-    assert b"currently running" in r.data and started == []
+    assert b"currently running" in r.data and len(started()) == 1
 
 
 def test_acme_redeploy_needs_an_issued_certificate_and_download_zip(acme):
@@ -327,13 +333,14 @@ def test_acme_redeploy_needs_an_issued_certificate_and_download_zip(acme):
                                                 "deploy_targets": []})
     config.save_config(cfg)
     r = post(c, "/domains/a.example.com/redeploy")
-    assert b"nothing to redeploy" in r.data and started == []
+    assert b"nothing to redeploy" in r.data and started() == []
     live = os.path.join(paths.plugin_etc("pa-acme"), "letsencrypt", "live", "a.example.com")
     os.makedirs(live)
     for name in ("fullchain.pem", "privkey.pem"):
         open(os.path.join(live, name), "w").write(name)
     post(c, "/domains/a.example.com/redeploy")
-    assert started[-1][1] == "redeploy-a.example.com" and started[-1][2][0].endswith("redeploy-cert.sh")
+    j = last_job()
+    assert (j["command"], j["key"], j["args"], j["grp"]) == ("redeploy", "redeploy-a.example.com", ["a.example.com"], "certbot")
     r = c.get("/p/pa-acme/domains/a.example.com/download")
     assert r.status_code == 200 and r.mimetype == "application/zip"
     assert sorted(zipfile.ZipFile(io.BytesIO(r.data)).namelist()) == ["fullchain.pem", "privkey.pem"]

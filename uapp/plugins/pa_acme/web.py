@@ -3,7 +3,7 @@ Web UI of the pa-acme plugin, mounted by the core at /p/pa-acme/.
 
 Ported from the standalone appliance's webui/app.py. What changed: routes hang off a Blueprint, login
 is enforced by the core on every route of this blueprint (login_required below is belt and braces),
-background renewals go through uapp.core.jobs, and the pieces that are not about certificates
+renewals and redeploys are queued as jobs (uapp.core.jobs) and run by the worker, and the pieces that are not about certificates
 (accounts, logs, email settings, OS updates) are core pages now.
 """
 import io
@@ -25,7 +25,6 @@ from .deploy_providers import INSTANCE_FIELDS, TARGET_FIELDS
 from .dns_providers import PROVIDER_FIELDS
 
 PLUGIN_ID = "pa-acme"
-SCRIPTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "scripts")
 
 PLACEHOLDER_EMAIL_DOMAINS = {
     "example.com", "example.org", "example.net", "example.edu",
@@ -68,8 +67,22 @@ def mask(value: str) -> str:
 
 # --------------------------------------------------------------- background jobs
 
-def _start(lock_name: str, script_name: str, args: list) -> None:
-    jobs.start_background(PLUGIN_ID, lock_name, [os.path.join(SCRIPTS_DIR, script_name), *args])
+def _enqueue(command: str, args: list, key: str) -> tuple:
+    """Queue one of this plugin's manifest commands. Returns (True, job_id) or (False, reason). The worker
+    (uapp-worker.service) runs it; the key makes a second request for the same work refuse instead of pile up."""
+    try:
+        return jobs.enqueue(PLUGIN_ID, command, args, key, source="web", requested_by=current_user() or "")
+    except jobs.JobError as exc:
+        return False, str(exc)
+
+
+def _after_enqueue(ok: bool, result, queued_message: str):
+    """Flash the outcome and send the operator to the job (live output) or back to the log on refusal."""
+    if ok:
+        flash(f"{queued_message} (job #{result}).", "success")
+        return redirect(url_for("job_detail", job_id=result))
+    flash(str(result), "error")
+    return redirect(url_for("logs", source=PLUGIN_ID))
 
 
 def _active_lock_labels() -> list:
@@ -189,15 +202,8 @@ def renew_now():
             "wait for them to finish before renewing all domains.", "error",
         )
         return redirect(url_for("logs", source=PLUGIN_ID))
-    try:
-        _start("renew-ALL", "acme-renew.sh", [])
-        flash(
-            "Renewal started for all domains in the background. "
-            "Refresh the log below to follow progress.", "success",
-        )
-    except Exception as exc:  # noqa: BLE001
-        flash(f"Could not start renewal: {exc}", "error")
-    return redirect(url_for("logs", source=PLUGIN_ID))
+    ok, result = _enqueue("renew", [], "renew-ALL")
+    return _after_enqueue(ok, result, "Renewal of all domains queued")
 
 
 @bp.route("/domains/<path:name>/renew", methods=["POST"])
@@ -211,17 +217,9 @@ def domain_renew(name):
         flash(f"A renewal or redeploy is already in progress for '{name}' (or for all domains).", "error")
         return redirect(url_for("logs", source=PLUGIN_ID))
     force = request.form.get("force") == "on"
-    try:
-        args = [name] + (["--force"] if force else [])
-        _start(f"renew-{name}", "acme-renew.sh", args)
-        suffix = " (forcing renewal outside the normal 30-day window)" if force else ""
-        flash(
-            f"Renewal started for '{name}' in the background{suffix}. "
-            "Refresh the log below to follow progress.", "success",
-        )
-    except Exception as exc:  # noqa: BLE001
-        flash(f"Could not start renewal for '{name}': {exc}", "error")
-    return redirect(url_for("logs", source=PLUGIN_ID))
+    ok, result = _enqueue("renew", [name] + (["--force"] if force else []), f"renew-{name}")
+    suffix = " (forcing renewal outside the normal 30-day window)" if force else ""
+    return _after_enqueue(ok, result, f"Renewal of '{name}' queued{suffix}")
 
 
 @bp.route("/domains/<path:name>/redeploy", methods=["POST"])
@@ -240,16 +238,9 @@ def domain_redeploy(name):
     if _domain_busy(name):
         flash(f"A renewal or redeploy is already in progress for '{name}' (or for all domains).", "error")
         return redirect(url_for("logs", source=PLUGIN_ID))
-    try:
-        _start(f"redeploy-{name}", "redeploy-cert.sh", [name])
-        flash(
-            f"Redeploy started for '{name}' in the background -- re-importing the existing "
-            "certificate and committing it to the configured firewall target(s). No new "
-            "ACME issuance is performed. Refresh the log below to follow progress.", "success",
-        )
-    except Exception as exc:  # noqa: BLE001
-        flash(f"Could not start redeploy for '{name}': {exc}", "error")
-    return redirect(url_for("logs", source=PLUGIN_ID))
+    ok, result = _enqueue("redeploy", [name], f"redeploy-{name}")
+    return _after_enqueue(ok, result, f"Redeploy of '{name}' queued: it re-imports the existing certificate and "
+                                      "commits it to the configured targets without a new ACME issuance")
 
 
 @bp.route("/domains")
@@ -645,12 +636,12 @@ def appliance_setup():
     })
     store.save_config(cfg)
     _audit(f"user '{current_user()}' set up automatic certificates for this appliance as '{hostname}'")
-    try:
-        _start(f"renew-{hostname}", "acme-renew.sh", [hostname])
-        flash(f"Set up '{hostname}' and started issuing its certificate. The web UI restarts for a few seconds "
-              "when the certificate is applied; then browse to the hostname.", "success")
-    except Exception as exc:  # noqa: BLE001
-        flash(f"Saved, but could not start issuance: {exc}", "error")
+    ok, result = _enqueue("renew", [hostname], f"renew-{hostname}")
+    if ok:
+        flash(f"Set up '{hostname}' and queued issuing its certificate (job #{result}). The web UI restarts for a "
+              "few seconds when the certificate is applied; then browse to the hostname.", "success")
+    else:
+        flash(f"Saved, but could not queue issuance: {result}", "error")
     return redirect(url_for(".appliance_cert"))
 
 

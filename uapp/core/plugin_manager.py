@@ -14,6 +14,7 @@ import importlib
 import logging
 import os
 import re
+import shlex
 import subprocess
 from dataclasses import dataclass, field
 
@@ -27,6 +28,13 @@ from uapp.core.plugin import BasePlugin
 log = logging.getLogger("uapp.plugin_manager")
 
 ID_RE = re.compile(r"^[a-z][a-z0-9-]{1,38}[a-z0-9]$")
+GROUP_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,39}$")
+# Per-command job options (manifest `commands.<name>`): how the worker runs it.
+DEFAULT_TIMEOUT = 3600          # seconds a job may run before the worker kills it
+MAX_TIMEOUT = 86400
+MAX_RETRIES = 5
+DEFAULT_RETRY_DELAY = 60        # base of the exponential backoff, seconds
+MAX_RETRY_DELAY = 3600
 PORT_RE = re.compile(r"^\d{1,5}/(tcp|udp)$")
 UNIT_PREFIX = "uapp-plugin-"
 WEB_UNIT = "uapp-web.service"
@@ -111,16 +119,48 @@ def _validate(raw: dict, directory: str) -> list:
     for name, spec in cmds.items():
         if not isinstance(spec, dict) or not (("entry" in spec) ^ ("exec" in spec)):
             problems.append(f"command '{name}' needs exactly one of entry/exec")
-        elif "exec" in spec:
+            continue
+        if "exec" in spec:
             target = os.path.normpath(os.path.join(directory, spec["exec"]))
             if not target.startswith(os.path.abspath(directory) + os.sep):
                 problems.append(f"command '{name}' exec path escapes the plugin directory")
+        problems.extend(_validate_job_options(name, spec))
     for t in raw.get("tasks") or []:
         if t.get("command") not in cmds:
             problems.append(f"task references unknown command '{t.get('command')}'")
         if not t.get("schedule"):
             problems.append("task needs a schedule (systemd OnCalendar value)")
+        if "key" in t and not (isinstance(t["key"], str) and 0 < len(t["key"]) <= 100 and t["key"].isprintable()):
+            problems.append(f"task for '{t.get('command')}': key must be a short printable string")
     return problems
+
+
+def _is_int(v, lo, hi) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) and lo <= v <= hi
+
+
+def _validate_job_options(name: str, spec: dict) -> list:
+    out = []
+    if "timeout" in spec and not _is_int(spec["timeout"], 1, MAX_TIMEOUT):
+        out.append(f"command '{name}': timeout must be a whole number of seconds from 1 to {MAX_TIMEOUT}")
+    if "retries" in spec and not _is_int(spec["retries"], 0, MAX_RETRIES):
+        out.append(f"command '{name}': retries must be a whole number from 0 to {MAX_RETRIES}")
+    if "retry_delay" in spec and not _is_int(spec["retry_delay"], 1, MAX_RETRY_DELAY):
+        out.append(f"command '{name}': retry_delay must be a whole number of seconds from 1 to {MAX_RETRY_DELAY}")
+    if "group" in spec and not (isinstance(spec["group"], str) and GROUP_RE.match(spec["group"])):
+        out.append(f"command '{name}': group must be lowercase letters, digits, '.', '_' or '-' (max 40 chars)")
+    return out
+
+
+def command_options(manifest: "Manifest", command: str) -> dict:
+    """The effective job options of a manifest command, with defaults applied."""
+    spec = manifest.commands.get(command) or {}
+    return {
+        "timeout": int(spec.get("timeout", DEFAULT_TIMEOUT)),
+        "retries": int(spec.get("retries", 0)),
+        "retry_delay": int(spec.get("retry_delay", DEFAULT_RETRY_DELAY)),
+        "group": spec.get("group") or None,
+    }
 
 
 _PROBLEMS = {}
@@ -286,8 +326,13 @@ def render_task_units(m: Manifest, task: dict) -> tuple:
     """(unit_base_name, service_unit_text, timer_unit_text) for one scheduled command."""
     cmd = task["command"]
     base = _unit_base(m.id, cmd)
+    # The timer no longer RUNS the command; it puts a job in the queue and exits. The worker
+    # (uapp-worker.service) runs it, so timeouts, retries, serialisation and the Jobs page apply to scheduled
+    # work exactly as they do to work started from the web UI. The key defaults to the command name, so a
+    # scheduled run that is still queued or running makes the next tick a no-op instead of piling up.
+    key = task.get("key") or cmd
     service = f"""[Unit]
-Description=Utility appliance plugin {m.id}: {cmd}
+Description=Utility appliance plugin {m.id}: queue {cmd}
 Wants=network-online.target
 After=network-online.target
 
@@ -297,7 +342,7 @@ User={system.service_user()}
 Group={system.service_user()}
 Environment=PYTHONPATH={paths.home()}
 Environment=UAPP_HOME={paths.home()}
-ExecStart={system.venv_python()} -m uapp run {m.id} {cmd}
+ExecStart={system.venv_python()} -m uapp jobs enqueue --key {shlex.quote(key)} --source timer {m.id} {cmd}
 ProtectSystem=strict
 ReadWritePaths={paths.etc()} {paths.var()} {paths.log_dir()} {paths.run()}
 NoNewPrivileges=true
@@ -435,6 +480,24 @@ def _remove_tasks(m: Manifest) -> None:
                 pass
     if m.tasks:
         system.daemon_reload()
+
+
+def refresh_units(progress=print) -> list:
+    """Re-render the timer/service units of every ENABLED plugin from its current manifest. This is what moves an
+    appliance installed before the job queue existed from "timers run the command" to "timers queue a job",
+    and what picks up a changed schedule after the code was updated. Idempotent. Returns the plugin ids done."""
+    system.require_root("Refreshing plugin units")
+    state = load_state()["enabled"]
+    done = []
+    found = discover()
+    for pid in sorted(state):
+        m = found.get(pid)
+        if m is None or not m.tasks:
+            continue
+        progress(f"Refreshing {len(m.tasks)} scheduled task(s) of {pid}")
+        _step("Refreshing scheduled tasks", _install_tasks, m)
+        done.append(pid)
+    return done
 
 
 def disable(plugin_id: str, progress=print) -> Manifest:

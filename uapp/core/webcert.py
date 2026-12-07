@@ -8,10 +8,10 @@ through install() below, and the console can inspect or roll it back (`uappctl w
 HOW A NEW CERTIFICATE TAKES EFFECT
     1. install() validates the pair, keeps ONE previous copy (webui.crt.prev / webui.key.prev), replaces the
        two files atomically, and drops a marker file (restart-requested).
-    2. uapp-web-restart.path (root) sees the marker and runs libexec/restart-web-after-cert.sh, which waits
-       for UI-started background jobs to finish (they live in the web unit's cgroup and a restart kills them),
-       restarts uapp-web, and then PROBES the live HTTPS listener: it must answer, and it must present the
-       certificate that is now on disk.
+    2. uapp-web-restart.path (root) sees the marker and runs libexec/restart-web-after-cert.sh, which restarts
+       uapp-web and then PROBES the live HTTPS listener: it must answer, and it must present the certificate
+       that is now on disk. (It does not wait for background jobs: they run in uapp-worker.service, so a web
+       restart cannot touch them, including the renewal that installed this certificate.)
     3. If it does not, the script runs `uappctl webcert rollback` as the service account, restarts again, and
        raises an alert. A bad certificate therefore cannot leave you locked out of the UI.
 

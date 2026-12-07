@@ -1,6 +1,6 @@
 id: pa-acme
 name: Certificates (Let's Encrypt)
-version: 1.0.0
+version: 1.1.0
 api_version: 1
 description: >
   Issues and renews Let's Encrypt certificates with DNS-01 validation (Azure DNS, Cloudflare, Route 53,
@@ -62,13 +62,21 @@ events:
     default: false
     key_label: Domain
 
+# Job options (see docs/PLUGINS.md): timeout in seconds; retries default to 0 on purpose, because these scripts
+# send their own failure alerts and certbot has rate limits, so a silent automatic retry would only hide a
+# problem or burn rate-limit headroom. `group` serialises jobs that share certbot's directory.
 commands:
   renew:
     exec: scripts/acme-renew.sh          # [domain] [--force]
+    timeout: 7200
+    group: certbot
   redeploy:
     exec: scripts/redeploy-cert.sh       # <domain>
+    timeout: 1800
+    group: certbot
   check-expiry:
     entry: ".expiry:command"             # [--dry-run]
+    timeout: 300
   import-legacy:
     entry: ".importer:command"           # one-time import from a standalone PA-LE-APP appliance
 
@@ -76,6 +84,7 @@ tasks:
   - command: renew
     schedule: "*-*-* 03:30:00"
     random_delay: 1800
+    key: renew-ALL                       # same key as the "Run renewal now" button: they can never run twice at once
   - command: check-expiry
     schedule: "*-*-* 07:30:00"
     random_delay: 1200

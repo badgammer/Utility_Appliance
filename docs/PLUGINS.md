@@ -37,12 +37,18 @@ events:                     # alert types this plugin can raise; shown on the No
 
 commands:                   # things `uappctl run <id> <command> [args]` can do. exactly one of entry / exec
   sweep:  {entry: ".jobs:sweep"}        # python: def sweep(ctx, argv) -> int
-  report: {exec: scripts/report.sh}     # script path relative to the plugin dir (cannot escape it)
+  report:                               # script path relative to the plugin dir (cannot escape it)
+    exec: scripts/report.sh
+    timeout: 600            # seconds a job may run before the worker stops it (default 3600, max 86400)
+    retries: 2              # extra attempts after a failure or timeout (default 0, max 5)
+    retry_delay: 30         # base of the exponential backoff in seconds: 30s, then 60s, ... (default 60, max 3600)
+    group: reports          # jobs with the same group (within this plugin) never run at the same time
 
-tasks:                      # commands that run on a schedule (systemd timer, as the service user)
+tasks:                      # commands that run on a schedule (systemd timer -> a job in the queue)
   - command: sweep
     schedule: "*:0/1"       # systemd OnCalendar expression
     random_delay: 30        # optional RandomizedDelaySec
+    key: sweep-all          # optional; the job's key, default is the command name (see "Background work" below)
 ```
 
 Relative references starting with `.` resolve inside the plugin package. Invalid manifests are skipped
@@ -73,7 +79,8 @@ ctx.etc_dir ctx.var_dir ctx.log_file        private directories, created on enab
 ctx.config_path(name)  ctx.load_config(default)  ctx.save_config(data)    atomic, 0600, 30 rolling backups
 ctx.log                                     logging.Logger "uapp.plugin.<id>"
 ctx.notify(event, key="", detail="")        email alert through the core sender; never raises
-ctx.jobs                                    start_background / is_busy / active
+ctx.enqueue(command, args=None, key=None)   queue one of YOUR manifest commands as a job -> (True, job_id) | (False, reason)
+ctx.jobs                                    uapp.core.jobs: enqueue / is_busy(key) / active() ...
 ctx.system                                  dnf / pip / systemctl / firewalld wrappers
 ```
 
@@ -105,10 +112,39 @@ Your plugin needs nothing extra for this: the page builds its buttons from the m
 same lifecycle code as `uappctl`. Keep `install()` idempotent and quick to fail with a clear message: whatever
 it raises is shown to the operator on the page (and the full log is kept in `/run/uapp/system/plugin-action.log`).
 
+## Background work
+
+Anything that takes more than a moment (a renewal, a probe sweep, a report) should be a **job**, not something your web
+request or timer runs itself. Put the work in a manifest `commands:` entry, then queue it:
+
+```python
+ok, job_id = ctx.enqueue("report", ["monthly"], key="report-monthly")      # from a web route: jobs.enqueue(PLUGIN_ID, ...)
+if not ok:
+    flash(job_id, "error")        # on refusal the second value is the reason, e.g. "'report-monthly' is already queued or running as job #7 (running)."
+```
+
+- The **key** names the thing being worked on. While a job with that key is queued, waiting to retry or running, a second
+  one is refused, so a timer and a button can never run the same work twice at once. Jobs without a key never collide.
+  Use `jobs.is_busy(plugin, key)` / `jobs.active(plugin)` to show "running" state on your pages.
+- Arguments are plain strings, at most 20 of 300 characters, and are passed to the command as separate argv entries.
+  **Never put secrets in them**: they are stored in the queue and shown on the Jobs page. Read secrets from your plugin's
+  config inside the command instead.
+- The command runs in `uapp-worker.service` as `python -m uapp run <id> <command> <args>`, in its own process group,
+  with stdout and stderr captured to the job's log (what you `print` is what the operator sees on the Jobs page). Exit code 0
+  is success; anything else is a failure (and is retried if you set `retries`).
+- Your command must be safe to run again after a failure and after being killed at the timeout. The worker stops
+  anything still running in the job's process group when the job ends.
+- Do **not** set `retries` on a command that sends its own failure alert or spends a rate-limited resource (pa-acme's
+  renew does both): a silent retry hides the problem.
+- Use `group` when two commands must not overlap (they share a directory, a lock, or an API with a rate limit).
+- A job only starts while its plugin is enabled; a queued job whose plugin was disabled is cancelled.
+
 ## Running things
 
-`uappctl run <id> <command> [args]` is what timers execute, so test a scheduled command by running it by hand.
-Its exit code is the command's exit code.
+`uappctl run <id> <command> [args]` runs a command right now in your terminal (the worker runs exactly the same thing
+for a job), so test a command by running it by hand. Its exit code is the command's exit code. Timers no longer run
+commands directly; they queue a job (`uappctl jobs enqueue ...`). To exercise the whole path:
+`sudo uappctl jobs enqueue <id> <command> [args]`, then `sudo uappctl jobs list` / `jobs show <n> --log`.
 
 ## Testing
 

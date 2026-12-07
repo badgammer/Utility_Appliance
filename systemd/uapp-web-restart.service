@@ -6,5 +6,5 @@ Type=oneshot
 User=root
 Environment=UAPP_HOME=/opt/uapp
 ExecStart=/opt/uapp/libexec/restart-web-after-cert.sh
-# Up to 15 minutes waiting for running jobs, plus two restarts and two health probes.
-TimeoutStartSec=1500
+# Two restarts and two health probes at most.
+TimeoutStartSec=300

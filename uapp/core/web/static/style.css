@@ -80,3 +80,14 @@ a.btn, a.btn:link, a.btn:visited { text-decoration: none; }
 .subnav a:hover, .subnav a:focus-visible { color: var(--text); }
 .subnav a.active { color: var(--text); border-bottom-color: var(--accent); font-weight: 600; }
 .container { max-width: 1040px; }
+
+/* --- job queue --- */
+.state { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; border: 1px solid var(--border); background: var(--panel-2); color: var(--muted); }
+.state-running { border-color: var(--accent); color: var(--accent); }
+.state-queued { border-color: var(--warn); color: var(--warn); }
+.state-succeeded { border-color: var(--ok); color: var(--ok); }
+.state-failed, .state-timeout { border-color: var(--err); color: #ff9b95; }
+.state-cancelled { color: var(--muted); }
+.filters { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 12px 0; }
+.filters select { width: auto; }
+.output-box { min-height: 120px; }

@@ -17,6 +17,7 @@
     <a href="{{ item.url }}">{{ item.label }}</a>
     {% endfor %}
     <a href="{{ url_for('plugins_page') }}">Plugins</a>
+    <a href="{{ url_for('jobs_page') }}">Jobs</a>
     <a href="{{ url_for('notifications_page') }}">Notifications</a>
     {% if system_updates_enabled %}
     <a href="{{ url_for('system_page') }}">System</a>
@@ -28,6 +29,9 @@
 </header>
 {% endif %}
 <main class="container">
+  {% if queue_warning %}
+    <div class="flash flash-error" data-queue-warning="1">{{ queue_warning }}</div>
+  {% endif %}
   {% with messages = get_flashed_messages(with_categories=true) %}
     {% if messages %}
       <div class="flash-list">

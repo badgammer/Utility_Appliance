@@ -110,7 +110,9 @@ def test_generated_units_are_sandboxed_and_run_the_plugin_command(demo):
     unit_dir = os.environ["UAPP_UNIT_DIR"]
     service = open(os.path.join(unit_dir, "uapp-plugin-t-demo-hello.service")).read()
     timer = open(os.path.join(unit_dir, "uapp-plugin-t-demo-hello.timer")).read()
-    assert "-m uapp run t-demo hello" in service and "User=uapp" in service
+    # the timer QUEUES a job (options before the positionals: argparse REMAINDER would swallow them otherwise)
+    assert "-m uapp jobs enqueue --key hello --source timer t-demo hello" in service and "User=uapp" in service
+    assert "-m uapp run t-demo hello" not in service
     assert "ProtectSystem=strict" in service and "NoNewPrivileges=true" in service
     assert "OnCalendar=*:0/5" in timer and "RandomizedDelaySec=30" in timer and "Persistent=true" in timer
 

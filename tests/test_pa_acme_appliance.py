@@ -16,6 +16,7 @@ from uapp.plugins.pa_acme import config
 from uapp.plugins.pa_acme.deploy_providers import (DeployProviderError, INSTANCE_FIELDS, PROVIDER_TYPES, TARGET_FIELDS,
                                                    get_provider)
 from certs import make_pair
+from qhelp import all_jobs, last_job
 
 PW = "correct-horse-battery"
 HOST = "uapp.corp.example.com"
@@ -143,15 +144,13 @@ def test_certbot_deploy_hook_installs_the_certificate_as_the_web_certificate(tmp
 @pytest.fixture
 def ui(monkeypatch, tls):
     pm.enable("pa-acme", progress=lambda m: None)
-    started = []
     import uapp.plugins.pa_acme.web as web
-    monkeypatch.setattr(web.jobs, "start_background", lambda pid, lock, argv, env=None: started.append((lock, argv)))
     monkeypatch.setattr(web, "_default_hostname", lambda: "")
     app = create_app()
     c = app.test_client()
     c.post("/setup", data={"username": "admin", "password": PW, "confirm": PW})
     c.post("/login", data={"username": "admin", "password": PW})
-    return c, started
+    return c, all_jobs
 
 
 def tok(c):
@@ -208,12 +207,13 @@ def test_setup_creates_target_and_domain_and_starts_issuance(ui):
     c, started = ui
     prep_config()
     r = post(c, "/appliance/setup", hostname=" UAPP.Corp.Example.com. ", dns_provider="azure1")
-    assert b"Set up" in r.data and b"started issuing" in r.data
+    assert b"Set up" in r.data and b"queued issuing its certificate" in r.data
     cfg = config.load_config()
     assert cfg["deploy_providers"]["this-appliance"] == {"type": "uapp-web", "settings": {}}
     dom = config.get_domain(cfg, HOST)                                   # normalised: lower-cased, trailing dot dropped
     assert dom["dns_provider"] == "azure1" and dom["deploy_targets"] == [{"target": "this-appliance"}]
-    assert started == [(f"renew-{HOST}", [os.path.join(os.path.dirname(config.__file__), "scripts", "acme-renew.sh"), HOST])]
+    (j,) = started()
+    assert (j["plugin"], j["command"], j["key"], j["args"], j["state"]) == ("pa-acme", "renew", f"renew-{HOST}", [HOST], "queued")
     page = c.get("/p/pa-acme/appliance").data.decode()
     assert f"managed for <strong class=\"mono\">{HOST}</strong>" in page and "Stop managing" in page
     assert "Set up and issue the certificate" not in page
@@ -228,7 +228,7 @@ def test_setup_rejects_bad_hostnames_and_changes_nothing(ui, host, expect):
     c, started = ui
     prep_config()
     r = post(c, "/appliance/setup", hostname=host, dns_provider="azure1")
-    assert expect.encode() in r.data and started == []
+    assert expect.encode() in r.data and started() == []
     assert config.load_config()["domains"] == [] and "this-appliance" not in config.load_config()["deploy_providers"]
 
 
@@ -241,7 +241,7 @@ def test_setup_rejects_unknown_provider_missing_email_and_double_setup(ui):
     prep_config()
     post(c, "/appliance/setup", hostname=HOST, dns_provider="azure1")
     r = post(c, "/appliance/setup", hostname="other.corp.example.com", dns_provider="azure1")
-    assert b"already managed through" in r.data and len(started) == 1
+    assert b"already managed through" in r.data and len(started()) == 1
 
 
 def test_setup_refuses_to_hijack_an_existing_domain_or_a_foreign_target_name(ui):
@@ -256,7 +256,7 @@ def test_setup_refuses_to_hijack_an_existing_domain_or_a_foreign_target_name(ui)
     config.upsert_deploy_provider(cfg, "this-appliance", "panos", {"hostname": "1.1.1.1"})
     config.save_config(cfg)
     assert b"different deploy target is already named" in post(c, "/appliance/setup", hostname=HOST, dns_provider="azure1").data
-    assert started == []
+    assert started() == []
 
 
 def test_setup_requires_csrf_and_login(ui, tls):
@@ -272,7 +272,8 @@ def test_buttons_post_to_the_existing_renew_and_redeploy_routes(ui, tls):
     c, started = ui
     prep_config()
     post(c, "/appliance/setup", hostname=HOST, dns_provider="azure1")
-    started.clear()
+    from qhelp import clear_queue
+    clear_queue()                                                              # frees renew-<HOST>: one active job per key
     page = c.get("/p/pa-acme/appliance").data.decode()
     assert f'action="/p/pa-acme/domains/{HOST}/renew"' in page
     assert "Re-apply the existing certificate" not in page                         # nothing issued yet
@@ -283,7 +284,7 @@ def test_buttons_post_to_the_existing_renew_and_redeploy_routes(ui, tls):
     page = c.get("/p/pa-acme/appliance").data.decode()
     assert "Re-apply the existing certificate" in page and f'action="/p/pa-acme/domains/{HOST}/redeploy"' in page
     post(c, f"/domains/{HOST}/renew", force="on")
-    assert started[-1][1][1:] == [HOST, "--force"]
+    assert last_job()["args"] == [HOST, "--force"]
 
 
 def test_busy_state_disables_buttons_and_auto_refreshes(ui):
@@ -291,7 +292,9 @@ def test_busy_state_disables_buttons_and_auto_refreshes(ui):
     prep_config()
     post(c, "/appliance/setup", hostname=HOST, dns_provider="azure1")
     from uapp.core import jobs
-    open(os.path.join(jobs._dir("pa-acme"), f"renew-{HOST}.lock"), "w").write("1")
+    from qhelp import clear_queue
+    clear_queue()
+    assert jobs.enqueue("pa-acme", "renew", [HOST], f"renew-{HOST}")[0]            # a renewal for this domain is queued
     page = c.get("/p/pa-acme/appliance").data.decode()
     assert "issuing or applying the certificate" in page and "location.reload()" in page and "disabled" in page
     assert b"is in progress" in post(c, "/appliance/remove").data
@@ -301,6 +304,9 @@ def test_remove_detaches_cleanly_and_keeps_other_targets(ui):
     c, _ = ui
     prep_config()
     post(c, "/appliance/setup", hostname=HOST, dns_provider="azure1")
+    assert b"is in progress" in post(c, "/appliance/remove").data              # the issuance job is still queued
+    from qhelp import clear_queue
+    clear_queue()
     r = post(c, "/appliance/remove")
     assert b"Automatic management removed" in r.data
     cfg = config.load_config()
@@ -308,6 +314,7 @@ def test_remove_detaches_cleanly_and_keeps_other_targets(ui):
     assert b"not managed here" in post(c, "/appliance/remove").data
     # a domain that also feeds a firewall keeps the firewall target
     post(c, "/appliance/setup", hostname=HOST, dns_provider="azure1")
+    clear_queue()
     cfg = config.load_config()
     config.upsert_deploy_provider(cfg, "fw1", "panos", {"hostname": "1.1.1.1"})
     cfg["domains"][0]["deploy_targets"].append({"target": "fw1", "cert_field_type": "ssl_tls_profile",

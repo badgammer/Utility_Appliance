@@ -1,0 +1,61 @@
+{% extends "base.html" %}
+{% block title %}Job #{{ j.id }}{% endblock %}
+{% block content %}
+<h1>Job #{{ j.id }}: {{ j.plugin }} <span class="mono">{{ j.command }}</span></h1>
+<p class="subtitle"><a href="{{ url_for('jobs_page') }}">&larr; All jobs</a></p>
+
+<div class="card">
+  <p>
+    <span class="state state-{{ j.state }}" id="job-state">{{ j.state }}</span>
+    <span id="job-message">{{ j.message }}</span>
+    {% if j.cancel_requested and j.active %}<span class="badge badge-warn">cancel requested</span>{% endif %}
+  </p>
+  <p class="helptext">
+    {% if j.args %}Arguments: <span class="mono">{{ j.args|join(' ') }}</span><br>{% endif %}
+    {% if j.key %}Key: <span class="mono">{{ j.key }}</span> (only one job with this key can be queued or running at a time)<br>{% endif %}
+    Requested by {{ j.source }}{% if j.requested_by %} / {{ j.requested_by }}{% endif %}
+    &middot; timeout {{ j.timeout_s }}s{% if j.grp %} &middot; runs one at a time with other <span class="mono">{{ j.grp }}</span> jobs{% endif %}<br>
+    Attempt {{ j.attempt }} of {{ j.max_attempts }}{% if j.exit_code is not none %} &middot; exit code {{ j.exit_code }}{% endif %}
+    {% if j.retry_of %}&middot; retry of <a href="{{ url_for('job_detail', job_id=j.retry_of) }}">#{{ j.retry_of }}</a>{% endif %}
+  </p>
+  <div style="display:flex; gap:8px;">
+    {% if j.active %}
+    <form method="post" action="{{ url_for('job_cancel', job_id=j.id) }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <button class="btn btn-danger" type="submit">Cancel</button>
+    </form>
+    {% else %}
+    <form method="post" action="{{ url_for('job_retry', job_id=j.id) }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <button class="btn btn-secondary" type="submit">Run again</button>
+    </form>
+    {% endif %}
+  </div>
+</div>
+
+<h2>Output</h2>
+<div class="log-box output-box" id="job-output">{{ output or '(no output yet)' }}</div>
+
+{% if j.active %}
+<script>
+// Follow the output while the job is active; stop (and reload once to show the final state) when it ends.
+(function () {
+  var box = document.getElementById('job-output'), offset = 0;
+  var started = false;
+  function poll() {
+    fetch({{ url_for('job_log', job_id=j.id)|tojson }} + '?offset=' + offset, {credentials: 'same-origin', cache: 'no-store'})
+      .then(function (r) { return r.ok ? r.json() : Promise.reject(); })
+      .then(function (d) {
+        if (!started) { box.textContent = ''; started = true; }
+        if (d.text) { box.textContent += d.text; box.scrollTop = box.scrollHeight; }
+        offset = d.offset;
+        if (!d.active) { setTimeout(function () { location.reload(); }, 600); return; }
+        setTimeout(poll, 1500);
+      })
+      .catch(function () { setTimeout(poll, 4000); });
+  }
+  poll();
+})();
+</script>
+{% endif %}
+{% endblock %}

@@ -193,6 +193,86 @@ def register(app):
         flash(message, "success" if ok else "error")
         return redirect(url_for("plugins_page"))
 
+    # ------------------------------------------------------------------ jobs
+    JOB_STATES = ("active", "queued", "running", "succeeded", "failed", "timeout", "cancelled")
+
+    @app.route("/jobs")
+    @login_required
+    def jobs_page():
+        plugin = request.args.get("plugin") or None
+        state = request.args.get("state") or None
+        if state and state not in JOB_STATES:
+            abort(400)
+        if plugin and plugin not in plugin_manager.discover():
+            abort(400)
+        error, rows, worker = "", [], None
+        try:
+            rows = jobs.list_jobs(plugin=plugin, state=state, limit=100)
+            worker = jobs.worker_status()
+        except jobs.JobError as exc:
+            error = str(exc)
+        return render_template("jobs.html", rows=rows, worker=worker, error=error, plugin=plugin, state=state,
+                               states=JOB_STATES, plugins=sorted(plugin_manager.discover()))
+
+    @app.route("/jobs/summary")
+    @login_required
+    def jobs_summary():
+        h = jobs.queue_health()
+        try:
+            sig = jobs.summary()["signature"] if h["ok"] else ""
+        except jobs.JobError:
+            sig = ""
+        return jsonify({"signature": sig, "queued": h["queued"], "running": h["running"],
+                        "worker_alive": h["worker_alive"]})
+
+    def _job_or_404(job_id):
+        try:
+            j = jobs.get(job_id)
+        except jobs.JobError as exc:
+            abort(503, str(exc))
+        if j is None:
+            abort(404)
+        return j
+
+    @app.route("/jobs/<int:job_id>")
+    @login_required
+    def job_detail(job_id):
+        j = _job_or_404(job_id)
+        return render_template("job_detail.html", j=j, output=jobs.log_tail(job_id))
+
+    @app.route("/jobs/<int:job_id>/log")
+    @login_required
+    def job_log(job_id):
+        j = _job_or_404(job_id)
+        try:
+            offset = int(request.args.get("offset", 0))
+        except ValueError:
+            offset = 0
+        text, new_offset = jobs.read_log(job_id, offset)
+        return jsonify({"text": text, "offset": new_offset, "state": j["state"], "active": j["active"],
+                        "message": j["message"]})
+
+    @app.route("/jobs/<int:job_id>/cancel", methods=["POST"])
+    @login_required
+    def job_cancel(job_id):
+        check_csrf()
+        _job_or_404(job_id)
+        ok, message = jobs.cancel(job_id)
+        flash(message, "success" if ok else "error")
+        return redirect(url_for("job_detail", job_id=job_id))
+
+    @app.route("/jobs/<int:job_id>/retry", methods=["POST"])
+    @login_required
+    def job_retry(job_id):
+        check_csrf()
+        _job_or_404(job_id)
+        ok, result = jobs.retry(job_id, requested_by=current_user() or "")
+        if ok:
+            flash(f"Queued again as job #{result}.", "success")
+            return redirect(url_for("job_detail", job_id=result))
+        flash(str(result), "error")
+        return redirect(url_for("job_detail", job_id=job_id))
+
     # ------------------------------------------------------------------ logs
     @app.route("/logs")
     @login_required
@@ -204,7 +284,10 @@ def register(app):
         source = request.args.get("source", "core")
         if source not in sources:
             abort(404)
-        active = [] if source == "core" else jobs.active(source)
+        try:
+            active = [] if source == "core" else jobs.active(source)
+        except jobs.JobError:
+            active = []                      # the banner already says the queue is unusable
         return render_template("logs.html", lines=tail_file(sources[source], n), n=n, source=source,
                                sources=list(sources), log_path=sources[source], active=active)
 

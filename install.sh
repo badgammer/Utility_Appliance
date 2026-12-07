@@ -93,7 +93,7 @@ install -m 0644 "$SRC_DIR/systemd/uapp.tmpfiles.conf" /usr/lib/tmpfiles.d/uapp.c
 if [ "$SYSTEMD_UP" -eq 1 ]; then
   systemd-tmpfiles --create /usr/lib/tmpfiles.d/uapp.conf
 else
-  mkdir -p /run/uapp/plugins /run/uapp/system && chown -R "$SERVICE_USER:$SERVICE_USER" /run/uapp/plugins
+  mkdir -p /run/uapp/system && chown "$SERVICE_USER:$SERVICE_USER" /run/uapp
 fi
 
 log "Generating a self-signed TLS certificate for the web UI (if not already present)..."
@@ -137,11 +137,20 @@ elif ! /usr/sbin/uappctl plugin list >/dev/null 2>&1; then
   echo "WARNING: 'uappctl plugin list' failed. Run it by hand to see the error." >&2
 fi
 
-log "Enabling the web UI service and the web-certificate restart watcher..."
-systemctl enable uapp-web.service uapp-web-restart.path
+log "Enabling the web UI, the job worker and the web-certificate restart watcher..."
+systemctl enable uapp-web.service uapp-worker.service uapp-web-restart.path
 if [ "$SYSTEMD_UP" -eq 1 ]; then
+  # The worker first: it must be up before timers start queueing work. A restart waits (up to its stop
+  # timeout) for a running job to finish, so re-running this installer does not cut a renewal short.
+  systemctl restart uapp-worker.service
   systemctl restart uapp-web.service
   systemctl start uapp-web-restart.path
+
+  log "Moving enabled plugins' timers to the job queue (re-rendering their units)..."
+  # Appliances installed before the queue existed have timers that run the command directly. This rewrites
+  # them to queue a job instead. Idempotent, and a no-op when no enabled plugin has scheduled tasks.
+  UAPP_HOME="$HOME_DIR" "$HOME_DIR/bin/uappctl" plugin refresh-units \
+    || echo "    WARNING: could not refresh plugin timers; run 'sudo uappctl plugin refresh-units' to see why."
 
   log "Re-applying enabled plugins whose code changed..."
   # `plugin list` prints STATE 'upgrade' when the version on disk differs from the installed one.

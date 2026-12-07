@@ -29,8 +29,7 @@ import os, signal, subprocess, sys, time
 log = os.environ["FAKE_LOG"]
 args = sys.argv[1:]
 with open(log, "a") as f:
-    locks = [n for r, d, fs in os.walk(os.path.join(os.environ["UAPP_RUN"], "plugins")) for n in fs if n.endswith(".lock")]
-    f.write("%%s locks_present=%%d\n" %% (" ".join(args), len(locks)))
+    f.write("%%s\n" %% " ".join(args))
 if args[:1] == ["restart"]:
     pidfile = os.environ["FAKE_PIDFILE"]
     if os.path.exists(pidfile):
@@ -99,7 +98,7 @@ def box(tmp_path, monkeypatch):
     port = free_port()
     env = dict(os.environ, PATH=f"{bindir}:{os.environ['PATH']}", UAPP_HOME=str(home), UAPP_WEB_TLS_DIR=str(tls),
                UAPP_ETC=str(root / "etc"), UAPP_RUN=str(root / "run"), UAPP_LOG_FILE=str(logdir / "uapp.log"),
-               UAPP_WEB_PORT=str(port), UAPP_PROBE_WAIT="3", UAPP_RESTART_POLL="0.2", UAPP_RESTART_WAIT_IDLE="3",
+               UAPP_WEB_PORT=str(port), UAPP_PROBE_WAIT="3",
                FAKE_LOG=str(tmp_path / "systemctl.log"), FAKE_PIDFILE=str(tmp_path / "web.pid"),
                PYTHONPATH=ROOT, UAPP_ETC_FOR_TEST="1")
     monkeypatch.setenv("UAPP_WEB_TLS_DIR", str(tls))
@@ -225,38 +224,22 @@ exec "{sys.executable}" "$@"
     assert "pa-acme.appliance_cert_rollback" in text and "previous one was restored" in text
 
 
-# ------------------------------------------------------------------ not killing running jobs
+# ------------------------------------------------------------------ jobs no longer matter to this script
 
-def test_waits_for_running_jobs_before_restarting(box):
-    """A UI-started job lives in the web unit's cgroup; restarting under it would kill the renewal mid-run."""
-    install_live(box)
-    start_old_service(box)
-    new_marker_and_cert(box, cn="new.example.com")
-    lock_dir = box.run_dir / "plugins" / "pa-acme"
-    lock_dir.mkdir(parents=True)
-    lock = lock_dir / "renew-ALL.lock"
-    lock.write_text("1")
-    p = subprocess.Popen(["bash", SCRIPT], env=box.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    time.sleep(1.0)
-    assert p.poll() is None and restarts(box) == []                          # still waiting; nothing restarted
-    lock.unlink()
-    out, _ = p.communicate(timeout=60)
-    assert p.returncode == 0, out
-    assert "waiting for running jobs" in out
-    assert restarts(box) == ["restart uapp-web.service locks_present=0"]     # restarted only after the job finished
-
-
-def test_a_stale_lock_does_not_block_forever(box):
+def test_restarts_immediately_even_while_a_job_is_running(box):
+    """Jobs run in uapp-worker.service (another unit and cgroup), so restarting the web UI cannot touch them and the
+    script no longer waits for anything. (It used to wait up to 15 minutes for UI-started jobs.)"""
     install_live(box)
     start_old_service(box)
     new_marker_and_cert(box, cn="new.example.com")
     d = box.run_dir / "plugins" / "pa-acme"
     d.mkdir(parents=True)
-    (d / "renew-stale.lock").write_text("999999")
+    (d / "renew-ALL.lock").write_text("1")                 # the old mechanism's marker: must be ignored entirely
     t0 = time.time()
-    r = run_script(box, UAPP_RESTART_WAIT_IDLE="1")
-    assert r.returncode == 0 and "restarting anyway" in r.stdout
-    assert time.time() - t0 < 30
+    r = run_script(box)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "waiting for running jobs" not in r.stdout and time.time() - t0 < 20
+    assert len(restarts(box)) == 1
 
 
 def test_marker_removed_first_so_a_failure_cannot_loop(box):
@@ -294,5 +277,5 @@ def test_units_match_the_script_and_marker():
 def test_installer_installs_and_enables_the_watcher():
     text = open(os.path.join(ROOT, "install.sh")).read()
     assert 'uapp-*.path' in text
-    assert "systemctl enable uapp-web.service uapp-web-restart.path" in text
+    assert "systemctl enable uapp-web.service uapp-worker.service uapp-web-restart.path" in text
     assert "systemctl start uapp-web-restart.path" in text

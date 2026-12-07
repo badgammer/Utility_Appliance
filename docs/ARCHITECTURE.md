@@ -20,14 +20,16 @@
                              +--------------------------------------+
 ```
 
-Everything runs as the unprivileged `uapp` account except the three System Updates helper units and
-`uappctl plugin enable/disable/upgrade`, which need root because they install packages and units.
+Everything runs as the unprivileged `uapp` account except the System Updates helper units, the web-certificate
+restart watcher and `uappctl plugin enable/disable/upgrade`, which need root because they install packages and
+units or restart a service.
 
 ## The core owns
 
 - the web shell (login, TOTP, CSRF, dashboard, Plugins, Notifications, Logs, System, Account)
 - the single email sender (SMTP or Microsoft 365 Graph) and per-alert rate limiting
 - `core.yaml`, `users.yaml`, `plugins.yaml`, and the plugin lifecycle
+- the job queue and the worker that runs it (below)
 
 ## A plugin owns
 
@@ -107,15 +109,14 @@ certbot deploy hook (uapp)  -> webcert.install(): validate pair, keep ONE previo
                                atomic replace of /etc/uapp/web-tls/webui.{crt,key}, drop restart-requested
 uapp-web-restart.path (root) sees the marker  ->  uapp-web-restart.service  ->  libexec/restart-web-after-cert.sh
    1. remove the marker first (a failing run cannot retrigger itself)
-   2. wait for UI-started jobs (lock files) to finish: they live in the web unit's cgroup and a restart kills them
-   3. systemctl restart uapp-web
-   4. probe https://127.0.0.1:8443 AS THE SERVICE ACCOUNT: it must answer AND serve the certificate now on disk
-   5. otherwise: `uappctl webcert rollback` (as the service account), restart again, raise
+   2. systemctl restart uapp-web (nothing to wait for: jobs run in uapp-worker.service, another unit and cgroup)
+   3. probe https://127.0.0.1:8443 AS THE SERVICE ACCOUNT: it must answer AND serve the certificate now on disk
+   4. otherwise: `uappctl webcert rollback` (as the service account), restart again, raise
       pa-acme.appliance_cert_rollback, exit 1
 ```
 
 Design points:
-- Root does only `rm` of the marker, the idle wait and `systemctl restart`. Every read or write of certificate files
+- Root does only `rm` of the marker and `systemctl restart`. Every read or write of certificate files
   (probe, rollback, status record, alert) runs as the service account via `runuser`, so a symbolic link planted in
   the service account's directories cannot make root overwrite a file. No new sudoers rule is needed.
 - The probe compares the certificate the listener serves against the file on disk. A service that restarted but
@@ -125,9 +126,60 @@ Design points:
 - Only one previous generation is kept. After an automatic rollback the rejected pair stays as `*.failed` for diagnosis.
 - Console recovery: `sudo uappctl webcert status` (also checks the live listener), `sudo uappctl webcert rollback`.
 
-Known limit (phase 1 removes it): the idle wait exists only because UI-started jobs are children of the web service.
-A real worker service would run them outside the web unit's cgroup and the wait would be unnecessary. A lock left by a
-crashed job delays the restart by up to 15 minutes, after which it restarts anyway.
+History: this script used to wait up to 15 minutes for UI-started jobs, because they were children of the web service
+and a restart killed them. The job worker (below) removed that.
+
+## Jobs: the queue and the worker
+
+```
+ timer (uapp-plugin-<id>-<cmd>.timer)  --\
+ web UI button (e.g. Run renewal now)  ---+--> uappctl jobs enqueue / jobs.enqueue()   (as 'uapp')
+ uappctl jobs retry / Jobs page "Run again" -/                |
+                                                              v
+                                       /var/lib/uapp/jobs.db  (SQLite, WAL, mode 0600)
+                                                              ^
+                                                              |  polls once a second
+                  uapp-worker.service (user 'uapp', its own cgroup)
+                     python -m uapp run <plugin> <command> <args...>   in its OWN process group
+                     stdout+stderr -> pipe -> /var/lib/uapp/jobs/<id>.log   (hard 20 MB cap)
+```
+
+- **A job is a reference, never a command line.** It names a plugin and a command from that plugin's manifest, plus
+  string arguments. The worker runs only commands the appliance itself discovered under `/opt/uapp`, with the arguments as
+  separate argv entries (nothing goes through a shell). A process that can write the queue can therefore run what it could
+  already run as the service account, nothing more. The worker is not root and has no sudo.
+- **One active job per (plugin, key).** The key names the work ("renew-vpn.example.com"). While a job with that key is
+  queued, waiting to retry or running, another with the same key is refused. It is a partial unique index, so it holds when
+  a timer and the web button fire in the same instant. The pa-acme timer uses the same key as "Run renewal now"
+  (`renew-ALL`), so they can no longer run twice at once (before the queue they could). A timer whose last run is still
+  going is a quiet no-op, not a pile-up and not a failed unit.
+- **Rules per command, in the manifest** (`timeout`, `retries`, `retry_delay`, `group`; see PLUGINS.md). A failed or
+  timed-out job with attempts left returns to the queue after `retry_delay * 2^(n-1)` seconds. Jobs in the same
+  `(plugin, group)` never run together (pa-acme's renew and redeploy share certbot's directory), and at most 2 run at once.
+  Cancel, a plugin being disabled, and an interrupted worker are never retried: a half-done renewal or deploy should be
+  looked at by a person first.
+- **A job's processes end with the job.** Timeout, cancel and shutdown send SIGTERM to the process group, then SIGKILL
+  after 10 seconds; when the main process ends, anything it left behind in the group is killed.
+- **Output is capped exactly.** A small thread per running job copies the pipe into the log and stops writing at the cap
+  (then the job is stopped). It is a thread, not the poll loop, because a job writing faster than the loop polls could
+  otherwise fill the disk before a once-a-second size check noticed.
+- **If plugins.yaml cannot be read the worker pauses** (jobs stay queued, the banner says why) instead of treating an
+  unreadable record as "plugin disabled" and cancelling work.
+- **Restarting the worker** (`systemctl restart uapp-worker`, which `install.sh` does) lets running jobs finish for up to
+  60 seconds (`KillMode=mixed`, `TimeoutStopSec=120`), then stops the rest and records them as interrupted. Jobs left
+  `running` by a worker that died are marked interrupted at the next start, which also frees their keys.
+- **Root never opens the database.** A SQLite file created by root is root-owned and unwritable for the web UI and the
+  worker, the same bug class that once took the web UI down. `jobs.connect()` refuses to run as root, and
+  `uappctl jobs ...` drops to the service account before doing anything, so `sudo uappctl jobs list` works.
+- **Scheduling stays in systemd timers** (calendar expressions, catch-up after downtime). A timer's service unit now just
+  runs `uappctl jobs enqueue` and exits; the output of the run is on the Jobs page, not in the timer's journal.
+  `install.sh` runs `uappctl plugin refresh-units`, which rewrites the timers of already-enabled plugins, so an appliance
+  upgraded from before the queue moves over by itself.
+- **The Jobs page** lists jobs (filter by plugin and state), follows a running job's output live, and has Cancel and Run
+  again. A banner on every page says when the worker is not running (it writes a heartbeat every 5 seconds) or is paused,
+  because queued work would otherwise wait silently. Finished jobs and their output are kept 30 days.
+
+Not built yet (Phase 2): a manifest `every: 60s` schedule for short intervals such as the ping monitor.
 
 ## File ownership (why root-run commands cannot lock the web UI out)
 
@@ -142,11 +194,12 @@ startup once (uninstalling a plugin rewrote `plugins.yaml` as root). Two defence
    of failing to start. The mutating commands (`enable`/`disable`/`upgrade`/`uninstall`, and the Plugins page) refuse
    to act on a record they cannot read, so a damaged file is never overwritten from an empty guess.
 
-## Known limits in phase 0
+## Known limits
 
-- Background renewals started from the web UI are still detached subprocesses with lock files
-  (`uapp.core.jobs`). The seam is in place: phase 1 replaces it with a worker and a SQLite queue
-  without touching plugin code.
+- The worker polls once a second, so a queued job starts up to a second later, and the Jobs page refreshes every few
+  seconds. Fine for renewals and probes, not a real-time system.
+- One worker process, 2 concurrent jobs. There is no priority or per-plugin concurrency limit yet.
+- A job interrupted by a worker restart is not retried automatically (on purpose, see above).
 - The web UI enables, disables and upgrades built-in plugins by the same pattern as System Updates (see
   "Enabling a plugin from the web UI" above). `uapp-plugin-action.service` does not set `UAPP_PLUGIN_PATH`,
   so root never loads code from outside `/opt/uapp` on that path: manage site-local plugins with
@@ -156,7 +209,7 @@ startup once (uninstalling a plugin rewrote `plugins.yaml` as root). Two defence
 
 ## Roadmap
 
-1. **Phase 1:** worker service, SQLite job queue, scheduler (replaces `uapp.core.jobs`, retries, job history page).
+1. **Phase 1 (done):** worker service, SQLite job queue, retries and timeouts, Jobs page.
 2. **Phase 2:** `ping-monitor` (scheduler, alert events, per-plugin SQLite state, dashboard widget).
 3. **Phase 3:** `smtp-relay` (long-running daemon unit, declared ports, shares the Microsoft 365 app registration with core alerts).
 4. **Phase 4:** `hyperv-dashboard` (token-authenticated ingest API for node collectors).

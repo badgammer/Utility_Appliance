@@ -12,6 +12,7 @@ Every plugin gets its own private directory under etc/, var/ and log/, named aft
 
     /etc/uapp/plugins/<id>/      0700   plugin config and credentials
     /var/lib/uapp/plugins/<id>/         plugin state / SQLite
+    /var/lib/uapp/jobs.db               the job queue (core). /var/lib/uapp/jobs/<id>.log is each job's output
     /var/log/uapp/plugins/<id>.log      plugin log
 """
 import os
@@ -67,6 +68,15 @@ def notify_state_file() -> str:
 
 def web_tls_dir() -> str:
     return _env("UAPP_WEB_TLS_DIR", os.path.join(etc(), "web-tls"))
+
+
+def jobs_db() -> str:
+    return _env("UAPP_JOBS_DB", os.path.join(var(), "jobs.db"))
+
+
+def jobs_dir() -> str:
+    """Per-job output logs: <jobs_dir>/<job id>.log"""
+    return _env("UAPP_JOBS_DIR", os.path.join(var(), "jobs"))
 
 
 def plugin_etc(plugin_id: str) -> str:

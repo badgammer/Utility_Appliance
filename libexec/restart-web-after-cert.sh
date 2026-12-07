@@ -1,7 +1,7 @@
 #!/bin/bash
 # Runs as ROOT, started by uapp-web-restart.path when /etc/uapp/web-tls/restart-requested exists.
 #
-# What root does here is deliberately tiny: remove the marker, wait for background jobs, `systemctl restart`.
+# What root does here is deliberately tiny: remove the marker, `systemctl restart`, and nothing else.
 # Everything that reads or writes certificate files (probe, rollback, alert) runs as the service account via
 # `runuser`, so a symbolic link planted in the service account's directories can never make root overwrite
 # an arbitrary file.
@@ -16,8 +16,6 @@ SVC_USER="${UAPP_USER:-uapp}"
 TLS_DIR="${UAPP_WEB_TLS_DIR:-$ETC_DIR/web-tls}"
 LOG_FILE="${UAPP_LOG_FILE:-${UAPP_LOG:-/var/log/uapp}/uapp.log}"
 MARK="$TLS_DIR/restart-requested"
-WAIT_IDLE="${UAPP_RESTART_WAIT_IDLE:-900}"      # seconds to wait for running jobs before restarting anyway
-POLL="${UAPP_RESTART_POLL:-5}"
 PROBE_WAIT="${UAPP_PROBE_WAIT:-45}"             # seconds to wait for the UI to answer after a restart
 PY="$HOME_DIR/venv/bin/python"
 export PYTHONPATH="$HOME_DIR${PYTHONPATH:+:$PYTHONPATH}" PYTHONDONTWRITEBYTECODE=1
@@ -39,19 +37,10 @@ probe() { local wait="$1"; shift; as_svc "$PY" -m uapp webcert probe --wait "$wa
 [ -e "$MARK" ] || { log "no restart marker; nothing to do"; exit 0; }
 rm -f "$MARK"        # first, so nothing below can retrigger this unit in a loop
 
-# A job started from the web UI runs inside the web service's cgroup and is killed by a restart.
-start=$(date +%s)
-announced=""
-while find "$RUN_DIR/plugins" -name '*.lock' -type f 2>/dev/null | grep -q .; do
-  if [ $(( $(date +%s) - start )) -ge "$WAIT_IDLE" ]; then
-    log "jobs still running after ${WAIT_IDLE}s (stale lock?); restarting anyway"
-    break
-  fi
-  [ -z "$announced" ] && { log "waiting for running jobs to finish before restarting the web UI"; announced=1; }
-  sleep "$POLL"
-done
+# No waiting for background jobs: they run in uapp-worker.service, a different unit and cgroup, so restarting
+# the web UI cannot touch them. (They used to be children of the web service, which is why this script once
+# had to wait up to 15 minutes for them.)
 
-rm -f "$MARK"        # coalesce certificates installed while we were waiting into this one restart
 log "restarting uapp-web.service to load the new certificate"
 systemctl restart uapp-web.service
 

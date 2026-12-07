@@ -12,7 +12,7 @@ import secrets
 
 from flask import Flask, request, url_for
 
-from uapp.core import paths, plugin_manager
+from uapp.core import jobs, paths, plugin_manager
 from uapp.core.web import security
 
 log = logging.getLogger("uapp.web")
@@ -58,6 +58,22 @@ def _mount_plugins(app: Flask) -> None:
             app.config["PLUGIN_LOAD_ERRORS"][pid] = f"{type(exc).__name__}: {exc}"
 
 
+def _queue_warning() -> str:
+    """One line for the banner on every page, or "" when the queue and worker are fine. Never raises."""
+    h = jobs.queue_health()
+    if not h["ok"]:
+        return f"The job queue cannot be used: {h['error']}"
+    if not h["worker_alive"]:
+        waiting = h["queued"] + h["running"]
+        lead = (f"{waiting} job(s) are waiting but the job worker is not running." if waiting
+                else "The job worker is not running, so scheduled and queued work will not start.")
+        return (lead + " Start it with: sudo systemctl start uapp-worker  "
+                "(diagnose: sudo uappctl jobs status; sudo journalctl -u uapp-worker -n 30)")
+    if h["note"]:
+        return f"The job worker is paused: {h['note']}"
+    return ""
+
+
 def create_app() -> Flask:
     app = Flask(__name__)
     app.secret_key = _load_or_create_secret_key()
@@ -81,11 +97,17 @@ def create_app() -> Flask:
                     except Exception:  # noqa: BLE001 - bad endpoint name in a manifest
                         continue
         return {
+            "queue_warning": _queue_warning() if security.current_user() else "",
             "csrf_token": security.csrf_token,
             "current_user": security.current_user(),
             "plugin_nav": nav,
             "system_updates_enabled": True,
         }
+
+    @app.template_filter("datetime")
+    def _fmt_datetime(ts):
+        import time
+        return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts)) if ts else "-"
 
     from uapp.core.web import views
     views.register(app)
