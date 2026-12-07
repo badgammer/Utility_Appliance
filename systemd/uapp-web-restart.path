@@ -1,0 +1,12 @@
+[Unit]
+Description=Restart the Utility Appliance web UI when a new web certificate has been installed
+
+[Path]
+# Level-triggered on purpose (PathExists, not PathChanged): if the marker is already there when this unit
+# starts (certificate installed while the watcher was down, or just before a reboot), it fires immediately.
+# The script removes the marker FIRST, so a failing run can never retrigger itself in a loop.
+PathExists=/etc/uapp/web-tls/restart-requested
+Unit=uapp-web-restart.service
+
+[Install]
+WantedBy=multi-user.target

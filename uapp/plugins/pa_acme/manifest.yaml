@@ -51,6 +51,11 @@ events:
     subject: Certificate renewed
     default: false
     key_label: Domain
+  appliance_cert_rollback:
+    label: A new certificate for this appliance's own web UI failed and was rolled back
+    subject: Appliance web certificate ROLLED BACK
+    default: true
+    key_label: Host
   deploy_success:
     label: Certificate deployed successfully
     subject: Certificate deployed

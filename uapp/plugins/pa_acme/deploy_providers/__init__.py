@@ -18,6 +18,7 @@ appliance is one tenant per host.)
 
 from .base import BaseDeployProvider, DeployProviderError
 from .panos import PanosDeployProvider
+from .uapp_web import UappWebDeployProvider
 
 try:
     from .iis import IisDeployProvider
@@ -26,13 +27,14 @@ except ImportError:  # pragma: no cover -- pywinrm not installed
 
 # Every deploy provider type this plugin knows how to build. "iis" is only present when pywinrm
 # is importable (the plugin's manifest lists it as a Python requirement).
-_ALL_PROVIDER_TYPES = {"panos": PanosDeployProvider}
+_ALL_PROVIDER_TYPES = {"panos": PanosDeployProvider, "uapp-web": UappWebDeployProvider}
 if IisDeployProvider is not None:
     _ALL_PROVIDER_TYPES["iis"] = IisDeployProvider
 
 # Connection-level settings for each named INSTANCE, shown on the
 # "Add/Edit deploy target" form -- parallels dns_providers.PROVIDER_FIELDS.
 _ALL_INSTANCE_FIELDS = {
+    "uapp-web": {"label": "This appliance (web UI certificate)", "fields": []},
     "panos": {
         "label": "Palo Alto Firewall (PAN-OS)",
         "fields": [
@@ -67,6 +69,7 @@ _ALL_INSTANCE_FIELDS = {
 # row. Fields flagged "fetchable" get a "Fetch options" button wired up
 # to GET /deploy-providers/<instance>/options (see web.py).
 _ALL_TARGET_FIELDS = {
+    "uapp-web": {"fields": []},
     "panos": {
         "fields": [
             {"name": "cert_field_type", "label": "Target type", "type": "select",

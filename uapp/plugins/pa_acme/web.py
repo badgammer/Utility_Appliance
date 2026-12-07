@@ -8,12 +8,14 @@ background renewals go through uapp.core.jobs, and the pieces that are not about
 """
 import io
 import os
+import re
+import socket
 import zipfile
 from datetime import datetime, timezone
 
 from flask import Blueprint, abort, flash, jsonify, redirect, render_template, request, send_file, url_for
 
-from uapp.core import jobs, paths
+from uapp.core import jobs, paths, webcert
 from uapp.core.web.security import check_csrf, current_user, login_required
 
 from . import config as store
@@ -31,6 +33,10 @@ PLACEHOLDER_EMAIL_DOMAINS = {
 }
 PRODUCTION_ACME_SERVER = "https://acme-v02.api.letsencrypt.org/directory"
 STAGING_ACME_SERVER = "https://acme-staging-v02.api.letsencrypt.org/directory"
+
+APPLIANCE_TARGET = "this-appliance"          # name of the deploy target instance the "This appliance" page manages
+APPLIANCE_TYPE = "uapp-web"
+HOSTNAME_RE = re.compile(r"^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]$")
 
 bp = Blueprint("pa_acme", __name__, template_folder="templates")
 
@@ -563,3 +569,116 @@ def deploy_provider_test(instance_name):
     return redirect(url_for(".deploy_providers_list"))
 
 
+
+
+# --------------------------------------------------------------- this appliance's own web certificate
+
+def _appliance_instances(cfg: dict) -> set:
+    return {n for n, p in cfg["deploy_providers"].items() if p.get("type") == APPLIANCE_TYPE}
+
+
+def _appliance_domains(cfg: dict) -> list:
+    inst = _appliance_instances(cfg)
+    return [d for d in cfg["domains"] if any(t.get("target") in inst for t in d.get("deploy_targets", []))]
+
+
+def _default_hostname() -> str:
+    fqdn = socket.getfqdn()
+    return fqdn.lower() if HOSTNAME_RE.match(fqdn.lower()) else ""
+
+
+@bp.route("/appliance")
+@login_required
+def appliance_cert():
+    cfg = store.load_config()
+    try:
+        info, info_error = webcert.read_info(), None
+    except webcert.WebCertError as exc:
+        info, info_error = None, str(exc)
+    managed = _appliance_domains(cfg)
+    domain = managed[0]["name"] if managed else None
+    server = cfg["acme"].get("server", "")
+    return render_template(
+        "pa_acme/appliance.html", info=info, info_error=info_error, last=webcert.last_apply(),
+        domain=domain, dns_provider=managed[0]["dns_provider"] if managed else None,
+        has_cert=bool(domain and domain_logic.cert_lineage_dir(domain, _live_dir())),
+        busy=bool(domain and _domain_busy(domain)), dns_providers=sorted(cfg["dns_providers"]),
+        acme_email=(cfg["acme"].get("email") or "").strip(), staging="staging" in server,
+        suggested=_default_hostname(), watcher_active=webcert.restart_watcher_active(),
+        web_port=webcert.web_port(),
+    )
+
+
+@bp.route("/appliance/setup", methods=["POST"])
+@login_required
+def appliance_setup():
+    check_csrf()
+    cfg = store.load_config()
+    hostname = request.form.get("hostname", "").strip().lower().rstrip(".")
+    dns_provider = request.form.get("dns_provider", "").strip()
+    managed = _appliance_domains(cfg)
+    error = None
+    if managed:
+        error = (f"This appliance's certificate is already managed through '{managed[0]['name']}'. "
+                 "Remove that first to use a different hostname.")
+    elif hostname.startswith("*."):
+        error = "A wildcard name cannot be used here; enter the single hostname you browse to."
+    elif not HOSTNAME_RE.match(hostname):
+        error = "Enter a fully qualified hostname such as uapp.corp.example.com (not an IP address)."
+    elif dns_provider not in cfg["dns_providers"]:
+        error = "Select the DNS provider that hosts this name's zone."
+    elif not (cfg["acme"].get("email") or "").strip():
+        error = "Set the ACME account email first (Settings tab); Let's Encrypt requires it."
+    elif APPLIANCE_TARGET in cfg["deploy_providers"] and cfg["deploy_providers"][APPLIANCE_TARGET].get("type") != APPLIANCE_TYPE:
+        error = f"A different deploy target is already named '{APPLIANCE_TARGET}'. Rename it first."
+    elif store.get_domain(cfg, hostname) is not None:
+        error = (f"A domain entry for '{hostname}' already exists. Add the '{APPLIANCE_TARGET}' deploy target to it "
+                 "on the Domains page instead.")
+    if error:
+        flash(error, "error")
+        return redirect(url_for(".appliance_cert"))
+
+    store.upsert_deploy_provider(cfg, APPLIANCE_TARGET, APPLIANCE_TYPE, {})
+    store.upsert_domain(cfg, hostname, {
+        "name": hostname, "dns_provider": dns_provider, "cert_name_prefix": "uapp-web",
+        "deploy_targets": [{"target": APPLIANCE_TARGET}],
+    })
+    store.save_config(cfg)
+    _audit(f"user '{current_user()}' set up automatic certificates for this appliance as '{hostname}'")
+    try:
+        _start(f"renew-{hostname}", "acme-renew.sh", [hostname])
+        flash(f"Set up '{hostname}' and started issuing its certificate. The web UI restarts for a few seconds "
+              "when the certificate is applied; then browse to the hostname.", "success")
+    except Exception as exc:  # noqa: BLE001
+        flash(f"Saved, but could not start issuance: {exc}", "error")
+    return redirect(url_for(".appliance_cert"))
+
+
+@bp.route("/appliance/remove", methods=["POST"])
+@login_required
+def appliance_remove():
+    check_csrf()
+    cfg = store.load_config()
+    managed = _appliance_domains(cfg)
+    if not managed:
+        flash("This appliance's certificate is not managed here.", "error")
+        return redirect(url_for(".appliance_cert"))
+    inst = _appliance_instances(cfg)
+    for d in managed:
+        if _domain_busy(d["name"]):
+            flash(f"A renewal or redeploy is in progress for '{d['name']}'; wait for it to finish.", "error")
+            return redirect(url_for(".appliance_cert"))
+    for d in managed:
+        others = [t for t in d.get("deploy_targets", []) if t.get("target") not in inst]
+        if others:
+            d["deploy_targets"] = others          # the domain also feeds other targets: only detach this one
+        else:
+            store.delete_domain(cfg, d["name"])
+    for name in list(inst):
+        if not store.deploy_provider_in_use(cfg, name):
+            store.delete_deploy_provider(cfg, name)
+    store.save_config(cfg)
+    _audit(f"user '{current_user()}' stopped managing this appliance's web certificate")
+    flash("Automatic management removed. The certificate currently in use stays installed until it expires; "
+          "its Let's Encrypt files are kept.", "success")
+    return redirect(url_for(".appliance_cert"))

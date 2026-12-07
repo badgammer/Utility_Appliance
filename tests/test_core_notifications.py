@@ -39,7 +39,7 @@ def smtpd(tmp_path):
 def test_registry_reads_plugin_manifests():
     ev = n.events()
     assert "pa-acme.renewal_failed" in ev and len(
-        [k for k in ev if k.startswith("pa-acme.")]) == 6
+        [k for k in ev if k.startswith("pa-acme.")]) == 7
     meta = ev["pa-acme.renewal_failed"]
     assert meta["subject"] == "Renewal FAILED" and meta["default"] is True and meta["min_hours"] == 6
 

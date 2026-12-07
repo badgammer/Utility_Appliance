@@ -38,6 +38,11 @@
         operational command) -- a role missing Operational Requests can still deploy certificates successfully
         even though "Test connection" fails, which is expected, not a sign anything else is broken.
       </p>
+    {% elif selected_type == "uapp-web" %}
+      <p class="helptext">
+        Installs the issued certificate as this appliance's own web UI certificate. There is nothing to configure.
+        The <a href="{{ url_for('.appliance_cert') }}">This appliance</a> page sets this up for you in one step.
+      </p>
     {% elif selected_type == "iis" %}
       <p class="helptext">
         Requires WinRM listening on the target Windows host (typically HTTPS/5986 with NTLM or Kerberos) and

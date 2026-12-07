@@ -95,3 +95,39 @@ def test_unreadable_state_is_a_message_not_a_traceback(capsys):
     assert main("plugin", "list") == 1
     err = capsys.readouterr().err
     assert "ERROR: Cannot read" in err and "Traceback" not in err
+
+
+# ------------------------------------------------------------------ uappctl webcert
+
+def test_webcert_status_rollback_and_probe(capsys, tmp_path, monkeypatch):
+    import shutil, socket
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    monkeypatch.setenv("UAPP_WEB_PORT", str(s.getsockname()[1]))      # a port nothing listens on (not the real 8443)
+    s.close()
+    from uapp.core import webcert
+    from certs import make_pair
+    d = tmp_path / "uapp-root" / "etc" / "web-tls"
+    d.mkdir(parents=True)
+    assert main("webcert", "status") == 0
+    assert "No web certificate" in capsys.readouterr().out
+    c1, k1 = make_pair(tmp_path / "a", cn="uapp.local")
+    shutil.copy(c1, webcert.cert_path())
+    shutil.copy(k1, webcert.key_path())
+    c2, k2 = make_pair(tmp_path / "b", cn="uapp.corp.example.com", issuer_cn="Test Root")
+    webcert.install(c2, k2)
+    assert main("webcert", "status") == 0
+    out = capsys.readouterr().out
+    assert "uapp.corp.example.com (issued by Test CA)" in out and "Previous certificate kept for rollback: yes" in out
+    assert "Last apply: pending" in out and "Live listener: NOT OK" in out          # nothing is listening in the test
+    assert main("webcert", "rollback") == 0
+    out = capsys.readouterr().out
+    assert "Restored the previous certificate (uapp.local)" in out and "Restarted uapp-web.service" in out
+    assert webcert.read_info()["subject_cn"] == "uapp.local"
+    assert main("webcert", "probe", "--record") == 1
+    assert webcert.last_apply()["result"] == "probe_failed"
+
+
+def test_webcert_rollback_with_nothing_to_restore_is_a_clear_error(capsys):
+    assert main("webcert", "rollback") == 1
+    assert "no previous web certificate" in capsys.readouterr().err

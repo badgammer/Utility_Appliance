@@ -1,0 +1,124 @@
+{% extends "base.html" %}
+{% block title %}This appliance{% endblock %}
+{% block content %}
+<h1>This appliance</h1>
+{% set active_tab = "appliance" %}
+{% include "pa_acme/_subnav.html" %}
+<p class="subtitle">Get a trusted Let's Encrypt certificate for this appliance's own web UI and keep it renewed automatically.</p>
+
+<div class="card">
+  <h2 style="margin-top:0;">Certificate in use now</h2>
+  {% if info_error %}
+    <div class="flash flash-error">{{ info_error }}</div>
+  {% elif info %}
+    <p>
+      <strong class="mono">{{ info.subject_cn or info.subject }}</strong>
+      {% if info.self_signed %}<span class="badge badge-warn">self-signed: browsers warn</span>
+      {% else %}<span class="badge badge-ok">issued by {{ info.issuer_name }}</span>{% endif %}
+      {% if info.days_left <= 0 %}<span class="badge badge-err">expired</span>
+      {% elif info.days_left <= 14 %}<span class="badge badge-warn">{{ info.days_left|int }} days left</span>{% endif %}
+    </p>
+    <p class="helptext">
+      Names: <span class="mono">{{ info.sans|join(', ') or '(none listed)' }}</span><br>
+      Valid until {{ info.not_after.strftime('%Y-%m-%d') }} ({{ info.days_left|int }} days left)<br>
+      SHA-256: <span class="mono">{{ info.fingerprint }}</span>
+    </p>
+  {% else %}
+    <p class="helptext">No web certificate is installed.</p>
+  {% endif %}
+
+  {% if last %}
+    <p class="helptext">
+      Last apply:
+      {% if last.result == 'ok' %}<span class="badge badge-ok">applied</span>
+      {% elif last.result == 'pending' %}<span class="badge badge-warn">waiting for the web UI restart</span>
+      {% elif last.result == 'rolled_back' %}<span class="badge badge-err">rolled back</span>
+      {% else %}<span class="badge badge-err">{{ last.result }}</span>{% endif %}
+      {{ last.at }}: {{ last.detail }}
+    </p>
+  {% endif %}
+  {% if not watcher_active %}
+    <div class="flash flash-error">The web-certificate restart watcher is not running, so a newly installed certificate would not be loaded.
+      Run <span class="mono">sudo bash ./install.sh</span> from the current source to install it.</div>
+  {% endif %}
+</div>
+
+{% if domain %}
+<div class="card">
+  <h2 style="margin-top:0;">Automatic certificate</h2>
+  <p>This appliance's certificate is managed for <strong class="mono">{{ domain }}</strong>
+     (DNS provider <span class="mono">{{ dns_provider }}</span>). It renews on the same schedule as your other certificates
+     (the daily timer renews at 30 days) and is applied automatically.</p>
+  {% if busy %}
+    <p><span class="badge" data-busy="1" style="border-color:#d8a531;color:#d8a531;">Working: issuing or applying the certificate</span>
+       <a href="{{ url_for('logs', source='pa-acme') }}">Follow the log</a></p>
+    <script>
+      // The web UI restarts for a few seconds when the new certificate is applied, so a plain reload would land on
+      // a browser error page and stop. Poll instead: errors during the restart are ignored and retried.
+      (function poll() {
+        setTimeout(function () {
+          fetch(location.href, {credentials: 'same-origin', cache: 'no-store'})
+            .then(function (r) { return r.ok ? r.text() : Promise.reject(); })
+            .then(function (t) { if (t.indexOf('data-busy="1"') === -1) { location.reload(); } else { poll(); } })
+            .catch(function () { poll(); });
+        }, 4000);
+      })();
+    </script>
+  {% endif %}
+  <div style="display:flex; gap:8px; flex-wrap:wrap;">
+    <form method="post" action="{{ url_for('.domain_renew', name=domain) }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <input type="hidden" name="force" value="on">
+      <button type="submit" class="btn" {% if busy %}disabled{% endif %}>Issue a new certificate now</button>
+    </form>
+    {% if has_cert %}
+    <form method="post" action="{{ url_for('.domain_redeploy', name=domain) }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <button type="submit" class="btn btn-secondary" {% if busy %}disabled{% endif %}>Re-apply the existing certificate</button>
+    </form>
+    {% endif %}
+    <form method="post" action="{{ url_for('.appliance_remove') }}"
+          onsubmit="return confirm('Stop managing this appliance\'s certificate? The certificate in use stays installed until it expires.');">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <button type="submit" class="btn btn-secondary" {% if busy %}disabled{% endif %}>Stop managing</button>
+    </form>
+  </div>
+  <p class="helptext" style="margin-top:12px;">
+    When a new certificate is applied the web UI restarts for a few seconds and checks that it comes back with the new
+    certificate. If it does not, the previous certificate is restored automatically and you get an alert (if alerts are on).
+    On the console: <span class="mono">sudo uappctl webcert status</span> and <span class="mono">sudo uappctl webcert rollback</span>.
+  </p>
+</div>
+{% else %}
+<div class="card">
+  <h2 style="margin-top:0;">Set up</h2>
+  {% if not dns_providers %}
+    <p>You need a DNS provider first: Let's Encrypt proves ownership of the name through DNS, so this appliance does not
+       have to be reachable from the internet. <a href="{{ url_for('.dns_provider_new') }}">Add a DNS provider &rarr;</a></p>
+  {% elif not acme_email %}
+    <p>Set the ACME account email first. <a href="{{ url_for('.settings_page') }}">Open Settings &rarr;</a></p>
+  {% else %}
+    {% if staging %}
+    <div class="flash flash-error">The ACME server is set to <strong>Staging</strong>, so the certificate will NOT be trusted by browsers.
+      Switch to Production in <a href="{{ url_for('.settings_page') }}">Settings</a> first.</div>
+    {% endif %}
+    <form method="post" action="{{ url_for('.appliance_setup') }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <label for="hostname">Hostname you will browse to</label>
+      <input type="text" id="hostname" name="hostname" required value="{{ suggested }}" placeholder="uapp.corp.example.com">
+      <p class="helptext">A real name in a zone you control. Create a DNS record for it that points to this appliance
+        (internal DNS is fine). Browsing by IP address will always show a name mismatch.</p>
+      <label for="dns_provider">DNS provider for that zone</label>
+      <select id="dns_provider" name="dns_provider">
+        {% for name in dns_providers %}<option value="{{ name }}">{{ name }}</option>{% endfor %}
+      </select>
+      <div class="form-actions">
+        <button type="submit" class="btn">Set up and issue the certificate</button>
+      </div>
+    </form>
+    <p class="helptext">This adds a domain and a deploy target named <span class="mono">this-appliance</span>, then issues the certificate.
+      The web UI (port {{ web_port }}) restarts for a few seconds when it is applied.</p>
+  {% endif %}
+</div>
+{% endif %}
+{% endblock %}

@@ -8,6 +8,7 @@ uappctl: the appliance console.
     uappctl plugin uninstall <id> [--purge --yes]
     uappctl plugin status [<id>]      health check
     uappctl run <id> <command> [args]   run a command a plugin declares (this is what its timers run)
+    uappctl webcert status|rollback   the appliance's own web UI certificate
     uappctl notify test | event ...   exercise the email sender
     uappctl --dry-run <anything>      print the OS commands instead of running them
 """
@@ -116,6 +117,46 @@ def _cmd_notify(args) -> int:
     return 0     # never fail a renewal because an alert could not be sent
 
 
+def _cmd_webcert(args) -> int:
+    from uapp.core import system, webcert
+    try:
+        if args.webcert_cmd == "status":
+            info = webcert.read_info()
+            if info is None:
+                print(f"No web certificate at {webcert.cert_path()}")
+            else:
+                kind = "self-signed" if info["self_signed"] else f"issued by {info['issuer_name']}"
+                print(f"Web UI certificate: {info['subject_cn'] or info['subject']} ({kind})")
+                print(f"  names:   {', '.join(info['sans']) or '(none)'}")
+                print(f"  expires: {info['not_after']:%Y-%m-%d} ({info['days_left']:.0f} days)")
+                print(f"  sha256:  {info['fingerprint']}")
+            last = webcert.last_apply()
+            if last:
+                print(f"Last apply: {last.get('result')} at {last.get('at')}: {last.get('detail', '')}")
+            prev = webcert.prev_paths()[0]
+            print(f"Previous certificate kept for rollback: {'yes' if os.path.exists(prev) else 'no'}")
+            ok, msg = webcert.probe(expect_file=webcert.cert_path() if info else None)
+            print(f"Live listener: {'OK' if ok else 'NOT OK'}: {msg}")
+            return 0
+        if args.webcert_cmd == "rollback":
+            info = webcert.rollback()
+            print(f"Restored the previous certificate ({info['subject_cn'] or info['subject']}).")
+            if system.is_root() or system.simulated():
+                system.systemctl("restart", "uapp-web.service", check=False)
+                print("Restarted uapp-web.service.")
+            else:
+                print("Now restart the web UI: sudo systemctl restart uapp-web")
+            return 0
+        ok, msg = webcert.probe_wait(args.wait, expect_file=args.expect_file)
+        if args.record:
+            webcert.record("ok" if ok else "probe_failed", msg)
+        print(msg, file=sys.stdout if ok else sys.stderr)
+        return 0 if ok else 1
+    except webcert.WebCertError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="uappctl", description="Utility appliance console.")
     p.add_argument("--version", action="version", version=f"uapp {__version__}")
@@ -143,6 +184,16 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("command")
     r.add_argument("args", nargs=argparse.REMAINDER)
     r.set_defaults(fn=_cmd_run)
+
+    w = sub.add_parser("webcert", help="The appliance's own web UI certificate")
+    wsub = w.add_subparsers(dest="webcert_cmd", required=True)
+    wsub.add_parser("status", help="Show the installed certificate and check the live listener")
+    wsub.add_parser("rollback", help="Restore the previous web certificate and restart the web UI")
+    pr = wsub.add_parser("probe", help="Check the live HTTPS listener (used by the restart watcher)")
+    pr.add_argument("--wait", type=float, default=0, help="seconds to keep retrying")
+    pr.add_argument("--expect-file", help="the listener must serve exactly this certificate")
+    pr.add_argument("--record", action="store_true", help="remember the result for the web UI")
+    w.set_defaults(fn=_cmd_webcert)
 
     n = sub.add_parser("notify", help="Email sender tools")
     nsub = n.add_subparsers(dest="notify_cmd", required=True)

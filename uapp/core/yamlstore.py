@@ -42,6 +42,16 @@ def _adopt(owner: tuple, *, fd: int = None, path: str = None) -> None:
         pass
 
 
+def dir_owner(path: str) -> tuple:
+    """Public form of _dir_owner for other core modules that write root-or-service-account files."""
+    return _dir_owner(path)
+
+
+def adopt(owner: tuple, *, fd: int = None, path: str = None) -> None:
+    """Public form of _adopt: give a file just created by root the directory's owner (no-op if not root)."""
+    _adopt(owner, fd=fd, path=path)
+
+
 def _backup_dir(path: str) -> str:
     return os.path.join(os.path.dirname(os.path.abspath(path)), "backups")
 

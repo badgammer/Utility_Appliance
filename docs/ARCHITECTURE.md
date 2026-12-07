@@ -95,13 +95,47 @@ same trust level as System Updates and as `sudo uappctl`. The runner therefore a
 plugin's directories contain a symbolic link, and the shared file helpers never follow links
 (`lchown`, `O_NOFOLLOW`), so a planted link cannot point root at an arbitrary file.
 
+## The appliance's own web certificate
+
+`pa-acme` can get a Let's Encrypt certificate for the appliance itself (Certificates > **This appliance**: enter the
+hostname and a DNS provider, and it creates a domain plus a `this-appliance` deploy target of type `uapp-web`,
+then issues). DNS-01 validation means the appliance does not need to be reachable from the internet. The file work
+is core (`uapp/core/webcert.py`), because the web UI is core; the plugin only calls `webcert.install()`.
+
+```
+certbot deploy hook (uapp)  -> webcert.install(): validate pair, keep ONE previous copy (*.prev),
+                               atomic replace of /etc/uapp/web-tls/webui.{crt,key}, drop restart-requested
+uapp-web-restart.path (root) sees the marker  ->  uapp-web-restart.service  ->  libexec/restart-web-after-cert.sh
+   1. remove the marker first (a failing run cannot retrigger itself)
+   2. wait for UI-started jobs (lock files) to finish: they live in the web unit's cgroup and a restart kills them
+   3. systemctl restart uapp-web
+   4. probe https://127.0.0.1:8443 AS THE SERVICE ACCOUNT: it must answer AND serve the certificate now on disk
+   5. otherwise: `uappctl webcert rollback` (as the service account), restart again, raise
+      pa-acme.appliance_cert_rollback, exit 1
+```
+
+Design points:
+- Root does only `rm` of the marker, the idle wait and `systemctl restart`. Every read or write of certificate files
+  (probe, rollback, status record, alert) runs as the service account via `runuser`, so a symbolic link planted in
+  the service account's directories cannot make root overwrite a file. No new sudoers rule is needed.
+- The probe compares the certificate the listener serves against the file on disk. A service that restarted but
+  kept serving a stale certificate counts as a failure.
+- Installing a pair identical to the current one changes nothing and does not restart the UI, so a "re-apply" or a
+  redeploy never bounces it needlessly.
+- Only one previous generation is kept. After an automatic rollback the rejected pair stays as `*.failed` for diagnosis.
+- Console recovery: `sudo uappctl webcert status` (also checks the live listener), `sudo uappctl webcert rollback`.
+
+Known limit (phase 1 removes it): the idle wait exists only because UI-started jobs are children of the web service.
+A real worker service would run them outside the web unit's cgroup and the wait would be unnecessary. A lock left by a
+crashed job delays the restart by up to 15 minutes, after which it restarts anyway.
+
 ## File ownership (why root-run commands cannot lock the web UI out)
 
 `uappctl` and the plugin runner execute as root; the web UI reads the same files as the `uapp` account on every
 request. Anything root creates would be root-owned 0600 and unreadable to the web process, which crashed it at
 startup once (uninstalling a plugin rewrote `plugins.yaml` as root). Two defences, plus a third for the failure case:
 
-1. `yamlstore.save` gives every file it creates (data, lock, backups directory, backup copies) the owner and group of
+1. `yamlstore.save` (and `webcert`'s own writers) give every file they create (data, lock, backups directory, backup copies) the owner and group of
    the directory it lives in, before the file becomes visible. No-op for non-root.
 2. `plugin_manager.save_state` also hands `plugins.yaml` and its lock back to the service account explicitly.
 3. The web UI treats an unreadable or damaged `plugins.yaml` as "no plugins" and shows a banner with the fix, instead

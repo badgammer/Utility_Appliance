@@ -100,7 +100,8 @@ log "Generating a self-signed TLS certificate for the web UI (if not already pre
 sudo -u "$SERVICE_USER" env UAPP_ETC="$ETC_DIR" "$HOME_DIR/libexec/generate-selfsigned-cert.sh" "$(hostname -f 2>/dev/null || hostname)"
 
 log "Installing systemd units..."
-for unit in "$SRC_DIR"/systemd/uapp-*.service; do
+for unit in "$SRC_DIR"/systemd/uapp-*.service "$SRC_DIR"/systemd/uapp-*.path; do
+  [ -f "$unit" ] || continue
   sed 's/\r$//' "$unit" > "/etc/systemd/system/$(basename "$unit")"
   chmod 0644 "/etc/systemd/system/$(basename "$unit")"
 done
@@ -136,10 +137,11 @@ elif ! /usr/sbin/uappctl plugin list >/dev/null 2>&1; then
   echo "WARNING: 'uappctl plugin list' failed. Run it by hand to see the error." >&2
 fi
 
-log "Enabling the web UI service..."
-systemctl enable uapp-web.service
+log "Enabling the web UI service and the web-certificate restart watcher..."
+systemctl enable uapp-web.service uapp-web-restart.path
 if [ "$SYSTEMD_UP" -eq 1 ]; then
   systemctl restart uapp-web.service
+  systemctl start uapp-web-restart.path
 
   log "Re-applying enabled plugins whose code changed..."
   # `plugin list` prints STATE 'upgrade' when the version on disk differs from the installed one.

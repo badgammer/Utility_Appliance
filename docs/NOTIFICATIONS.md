@@ -55,6 +55,7 @@ uappctl notify event <plugin-id>.<event> --key <subject> --detail "text"     # a
 | `pa-acme.dns_failure` | A DNS-01 TXT record could not be added or removed (once per domain per 6 h) | on |
 | `pa-acme.renewal_failed` | certbot failed for a domain; the email includes the tail of certbot's output (once per domain per 6 h) | on |
 | `pa-acme.deploy_failed` | One or more deploy targets rejected the certificate; lists failing and succeeding targets (once per domain per 6 h) | on |
+| `pa-acme.appliance_cert_rollback` | A new certificate for the appliance's own web UI could not be used, so the previous one was restored (or, if even that failed, console access is needed). Raised by the restart watcher, not by certbot. | on |
 | `pa-acme.renewal_success` | certbot issued or renewed a certificate (not for "not due yet", not for a Redeploy) | off |
 | `pa-acme.deploy_success` | Every deploy target for a domain succeeded (also for a Redeploy) | off |
 
