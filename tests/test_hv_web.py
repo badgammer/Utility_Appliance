@@ -675,3 +675,39 @@ def test_a_cluster_host_the_cluster_reports_but_that_sends_nothing_is_not_shown_
     assert "no data" in html and "the service is not running" in html
     host_page = page(ui, "/hosts/hv02")
     assert "answers, but no data is arriving from it" in host_page
+
+
+# ------------------------------------------------------------------ the installer form starts from the host that is listed
+def installer_form_values(c, base="http://10.0.0.9"):
+    import re as _re
+    assert c.post("/login", data={"username": "admin", "password": PW}, base_url=base).status_code == 302
+    html = c.get(BASE + "/nodes", base_url=base).data.decode()
+    return tuple(_re.search(rf'id="{i}" name="{n}" value="([^"]*)"', html).group(1) for i, n in (("i-dns", "dns"), ("i-ip", "ip")))
+
+
+def test_the_installer_form_starts_from_the_address_or_name_the_one_listed_host_is_reached_by(ui):
+    cfg = config.load(ui.ctx)
+    cfg["nodes"] = ["172.18.0.19"]
+    config.save(ui.ctx, cfg)
+    assert installer_form_values(ui) == ("", "172.18.0.19")                                   # listed by address: the certificate must carry it
+    cfg["nodes"] = ["HVTEMP-01"]
+    config.save(ui.ctx, cfg)
+    assert installer_form_values(ui) == ("HVTEMP-01", "")
+    cfg["nodes"] = ["HV01", "HV02"]
+    config.save(ui.ctx, cfg)
+    assert installer_form_values(ui) == ("", "")                                              # several hosts: one script cannot be right for all, so do not guess
+    cfg["nodes"] = []
+    config.save(ui.ctx, cfg)
+    assert installer_form_values(ui) == ("", "")
+    cfg["nodes"] = ["172.18.0.19"]
+    config.save(ui.ctx, cfg)
+    assert "filled in from the host you listed" in ui.get(BASE + "/nodes", base_url="http://10.0.0.9").data.decode()
+
+
+def test_the_prefilled_address_ends_up_in_the_downloaded_script(ui):
+    cfg = config.load(ui.ctx)
+    cfg["nodes"] = ["172.18.0.19"]
+    config.save(ui.ctx, cfg)
+    _dns, ip = installer_form_values(ui)
+    r = ui.get(f"{BASE}/installer.ps1?mode=local&https=1&ip={ip}&allow_from=10.0.0.9")
+    assert b"IPAddress = '172.18.0.19'" in r.data and b"creates a self-signed certificate for: 172.18.0.19" in r.data

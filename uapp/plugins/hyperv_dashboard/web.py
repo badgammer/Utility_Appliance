@@ -11,7 +11,7 @@ from uapp.core import plugin_manager, system
 from uapp.core.web.security import check_csrf, current_user, login_required
 from uapp.plugins.hyperv_dashboard import alerts, certs, charts, config, fmt, history, installer, localscan, queries, transport
 from uapp.plugins.hyperv_dashboard import db as hvdb
-from uapp.plugins.hyperv_dashboard.model import COLLECTORS
+from uapp.plugins.hyperv_dashboard.model import COLLECTORS, is_address
 
 PLUGIN_ID = "hyperv-dashboard"
 bp = Blueprint("hyperv_dashboard", __name__, template_folder="templates")
@@ -231,6 +231,15 @@ def collectors_page():
                                running=system.unit_active(plugin_manager.service_unit_name(PLUGIN_ID, "collector")))
 
 
+def _listed_host(cfg: dict) -> dict:
+    """What to pre-fill in the installer form: when exactly one host is listed, the address or name the appliance uses for it. The certificate
+    must carry exactly what the appliance connects to, so the form should start from it rather than from a blank."""
+    nodes = cfg.get("nodes") or []
+    if len(nodes) != 1:
+        return {"dns": "", "ip": ""}
+    return {"dns": "", "ip": nodes[0]} if is_address(nodes[0]) else {"dns": nodes[0], "ip": ""}
+
+
 @bp.route("/nodes", methods=["GET", "POST"])
 @login_required
 def nodes_page():
@@ -256,6 +265,7 @@ def nodes_page():
         return render_template("hyperv_dashboard/nodes.html", cfg=shown, limits=config.LIMITS, auths=config.AUTHS, has_password=bool(cfg["password"]),
                                nodes=queries.nodes(conn, cfg["nodes"]), unlisted=queries.unlisted_hosts(conn), problem=config.ready(cfg),
                                single_hosts=[(n, f) for n, f in singles], max_folders=config.MAX_SCAN_FOLDERS, appliance_ip=appliance_address(),
+                               listed_host=_listed_host(cfg),
                                ca_certs=[certs.describe(d) for d in certs.pem_to_ders(cfg['ca_pem'])])
 
 

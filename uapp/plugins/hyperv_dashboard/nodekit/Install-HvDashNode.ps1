@@ -29,12 +29,17 @@
 .PARAMETER Elevate        (workgroup) Also add 'Administrators' to the virtual account. Use it ONLY if the storage collectors come
                           back empty with the default (see SETUP.md); the endpoint still exposes nothing but the read-only functions.
 .PARAMETER ConfigureHttps (workgroup) Create a self-signed certificate, an HTTPS WinRM listener on 5986 and a firewall rule, and write
-                          the public certificate to C:\ProgramData\HvDash for the appliance. Skipped if an HTTPS listener already exists.
+                          the public certificate to C:\ProgramData\HvDash for the appliance. A listener this installer made earlier is reused if its certificate is still good
+                          and carries the names asked for, and replaced if not.
 .PARAMETER DnsName        (workgroup, with -ConfigureHttps) Names the appliance will use for this host. The first is the certificate's
                           name. Default: this computer's name.
 .PARAMETER IPAddress      (workgroup, with -ConfigureHttps) Add this address to the certificate, if the appliance connects by IP address.
 .PARAMETER AllowFrom      (workgroup, with -ConfigureHttps) Limit the firewall rule to this remote address or range (the appliance).
 .PARAMETER EnablePSRemoting (workgroup) Run Enable-PSRemoting first (needed on a host where WinRM has never been set up).
+.PARAMETER ReplaceHttpsListener (workgroup, with -ConfigureHttps) Replace an HTTPS WinRM listener whose certificate this installer did not make. Without it such a
+                          listener is left alone. A listener whose certificate this installer DID make is replaced automatically when that certificate is
+                          missing, expiring, or does not carry the names and address asked for now.
+.PARAMETER SkipSelfTest   (workgroup) Do not test the finished endpoint by connecting to it from this host as the connect account.
 .PARAMETER TranscriptDir  Where JEA writes per-session transcripts.
 #>
 [CmdletBinding(SupportsShouldProcess, DefaultParameterSetName = 'Domain')]
@@ -52,6 +57,8 @@ param(
     [Parameter(ParameterSetName = 'Local')][string]$IPAddress,
     [Parameter(ParameterSetName = 'Local')][string]$AllowFrom,
     [Parameter(ParameterSetName = 'Local')][switch]$EnablePSRemoting,
+    [Parameter(ParameterSetName = 'Local')][switch]$ReplaceHttpsListener,
+    [Parameter(ParameterSetName = 'Local')][switch]$SkipSelfTest,
 
     [string]$TranscriptDir = 'C:\ProgramData\HvDash\JeaTranscripts'
 )
@@ -61,7 +68,8 @@ $groupName = 'HvDash-Collectors'
 
 $src  = Join-Path $PSScriptRoot 'HvDash.Node'
 $ver  = (Import-PowerShellDataFile (Join-Path $src 'HvDash.Node.psd1')).ModuleVersion
-$expectedFunctions = @((Import-PowerShellDataFile (Join-Path $src 'HvDash.Node.psd1')).FunctionsToExport).Count
+$expectedFunctionNames = @((Import-PowerShellDataFile (Join-Path $src 'HvDash.Node.psd1')).FunctionsToExport)
+$expectedFunctions = $expectedFunctionNames.Count
 
 # The module goes DIRECTLY in its own folder, not in a version subfolder (...\HvDash.Node\0.3.0). Windows looks for a JEA role definition
 # (RoleCapabilities\HvDashCollector.psrc) one level inside each module folder and does not look inside version folders, so with a version
@@ -98,6 +106,105 @@ if ($isLocal) {
     $RunAsGmsa = $RunAsGmsa.TrimEnd('$')   # New-PSSessionConfigurationFile expects DOMAIN\Name without the $
 }
 
+function Set-HvDashRoleModules {
+    # The role definition names the modules the collectors' commands come from (CimCmdlets, Hyper-V, Storage, NetAdapter...). A restricted endpoint loads
+    # only a few basic modules by itself, so without them every collector fails with "CommandNotFoundException". Naming a module the host does NOT have
+    # makes every session fail to start, so this keeps only the modules that exist here, and adds FailoverClusters when the host has it.
+    param([string]$RoleFile)
+    $original = [System.IO.File]::ReadAllText($RoleFile)
+    $declared = @((Import-PowerShellDataFile -Path $RoleFile).ModulesToImport)
+    $want = @($declared) + @('FailoverClusters' | Where-Object { $declared -notcontains $_ })
+    $keep = @()
+    $missing = @()
+    foreach ($m in $want) {
+        if ($m -eq 'HvDash.Node' -or (Get-Module -ListAvailable -Name $m -ErrorAction SilentlyContinue)) { $keep += $m } else { $missing += $m }
+    }
+    $list = ($keep | ForEach-Object { "'$_'" }) -join ', '
+    $updated = $original -replace '(?m)^(\s*ModulesToImport\s*=\s*)@\([^)]*\)', ('${1}@(' + $list + ')')
+    [System.IO.File]::WriteAllText($RoleFile, $updated, (New-Object System.Text.ASCIIEncoding))
+    $check = @((Import-PowerShellDataFile -Path $RoleFile).ModulesToImport)
+    if (($check -join ',') -ne ($keep -join ',')) {
+        [System.IO.File]::WriteAllText($RoleFile, $original, (New-Object System.Text.ASCIIEncoding))
+        throw "Could not write the module list into $RoleFile (it reads back as: $($check -join ', ')). The original file was restored."
+    }
+    [pscustomobject]@{ Loaded = $keep; Missing = $missing }
+}
+
+function Get-HvDashHttpsListeners {
+    # Each HTTPS WinRM listener with the certificate it points at ($null in Certificate when that certificate no longer exists).
+    foreach ($l in @(Get-ChildItem WSMan:\localhost\Listener -ErrorAction SilentlyContinue | Where-Object { $_.Keys -contains 'Transport=HTTPS' })) {
+        $thumb = [string]@(Get-ChildItem $l.PSPath | Where-Object { $_.Name -eq 'CertificateThumbprint' })[0].Value
+        $cert = $null
+        if ($thumb) { $cert = Get-ChildItem Cert:\LocalMachine\My -ErrorAction SilentlyContinue | Where-Object { $_.Thumbprint -eq $thumb } | Select-Object -First 1 }
+        [pscustomobject]@{ Path = $l.PSPath; Thumbprint = $thumb; Certificate = $cert }
+    }
+}
+
+function Test-HvDashEndpointEndToEnd {
+    # Connects to the finished endpoint from THIS host as the connect account and runs every collector, then tries commands that must be refused.
+    # This is the same thing the appliance does, so a problem shows up here, during the installation, with the real error. Never fatal.
+    param([string]$User, [securestring]$Password, [string[]]$Functions)
+    $cred = New-Object System.Management.Automation.PSCredential($User, $Password)
+    $session = $null
+    try {
+        $session = New-PSSession -ComputerName localhost -ConfigurationName HvDashCollector -Credential $cred -ErrorAction Stop
+    } catch {
+        Write-Warning "Could not open the endpoint from this host to test it, so it was not tested: $($_.Exception.Message)"
+        return
+    }
+    try {
+        $failed = 0
+        foreach ($fn in $Functions) {
+            $text = if ($fn -eq 'Get-HvDashVhdScan') { "$fn -Folder 'C:\ProgramData\Microsoft\Windows\Hyper-V' -Json" } else { "$fn -Json" }
+            try {
+                $out = @(Invoke-Command -Session $session -ScriptBlock ([scriptblock]::Create($text)) -ErrorAction Stop)
+                if ($out.Count -ge 1 -and ([string]$out[-1]).StartsWith('{"schema"')) {
+                    Write-Host ("  ok      {0}" -f $fn)
+                } else {
+                    $failed++
+                    Write-Warning ("  FAILED  {0}: it returned {1} item(s) and none of them is the collector's answer" -f $fn, $out.Count)
+                }
+            } catch {
+                $failed++
+                Write-Warning ("  FAILED  {0}: {1}" -f $fn, $_.Exception.Message)
+            }
+        }
+        $leaked = @()
+        foreach ($text in @('Get-VM', 'Get-CimInstance -ClassName Win32_OperatingSystem', 'Get-Process', 'Get-ChildItem C:\')) {
+            try {
+                $null = Invoke-Command -Session $session -ScriptBlock ([scriptblock]::Create($text)) -ErrorAction Stop
+                $leaked += $text
+            } catch { }
+        }
+        if ($leaked.Count -gt 0) {
+            Write-Warning "The endpoint also ALLOWS: $($leaked -join '; '). It is meant to allow only the Get-HvDash functions. Do not use it until this is understood."
+        } else {
+            Write-Host '  ok      commands that must be refused (Get-VM, Get-CimInstance, Get-Process, Get-ChildItem) are refused'
+        }
+        if ($failed -eq 0 -and $leaked.Count -eq 0) { Write-Host 'Self-test passed: every collector works through the endpoint, and nothing else is allowed.' }
+        elseif ($failed -gt 0) { Write-Warning "$failed collector(s) failed through the endpoint. The appliance will see the same errors. Send them (or the lines above) for diagnosis." }
+    } finally {
+        if ($session) { Remove-PSSession $session -ErrorAction SilentlyContinue }
+    }
+}
+
+function Write-HvDashCertificate {
+    # Saves the certificate as PEM and prints it and its SHA-256 fingerprint, in the format the appliance's "Check certificate" shows.
+    param($Cert, [string]$Why)
+    $pemDir  = 'C:\ProgramData\HvDash'
+    New-Item -ItemType Directory -Path $pemDir -Force | Out-Null
+    $pemPath = Join-Path $pemDir "hvdash-$($env:COMPUTERNAME).pem"
+    $b64 = [Convert]::ToBase64String($Cert.RawData, [Base64FormattingOptions]::InsertLineBreaks)
+    "-----BEGIN CERTIFICATE-----`r`n$b64`r`n-----END CERTIFICATE-----" | Set-Content -Path $pemPath -Encoding ascii
+    $fingerprint = [System.BitConverter]::ToString([System.Security.Cryptography.SHA256]::Create().ComputeHash($Cert.RawData)).Replace('-', ':')
+    Write-Host ''
+    Write-Host "$Why Certificate saved to $pemPath"
+    Write-Host "SHA-256 fingerprint: $fingerprint"
+    Write-Host 'On the appliance, Hyper-V > Nodes, either press "Check certificate" next to this host and compare that fingerprint, or paste this into "CA certificate to trust":'
+    Write-Host ''
+    Get-Content $pemPath | Write-Host
+}
+
 if ($PSCmdlet.ShouldProcess($dest, "Install module version $ver (replacing any earlier copy, including a version folder left by an older installer)")) {
     if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Recurse -Force }
     New-Item -ItemType Directory -Path $dest -Force | Out-Null
@@ -107,6 +214,12 @@ if ($PSCmdlet.ShouldProcess($dest, "Install module version $ver (replacing any e
         throw "The role definition $roleName.psrc was copied to $roleFile but Windows would not find it there: it is not directly inside a module folder under the machine module path. Check the folders in the machine PSModulePath."
     }
     Write-Host "Module installed to $dest. Windows will find the role definition at: $($found[0])"
+    $mods = Set-HvDashRoleModules $roleFile
+    Write-Host "The endpoint loads these modules for the collectors: $($mods.Loaded -join ', ')"
+    foreach ($m in $mods.Missing) {
+        if ($m -eq 'FailoverClusters') { Write-Host "  ($m is not installed on this host, which is normal for a host that is not in a cluster: left out.)" }
+        else { Write-Warning "The module '$m' is not installed on this host, so it was left out and the collectors that need it will fail. Install the Hyper-V PowerShell module / the missing Windows feature." }
+    }
 }
 if ($PSCmdlet.ShouldProcess($TranscriptDir, 'Create transcript directory')) {
     New-Item -ItemType Directory -Path $TranscriptDir -Force | Out-Null
@@ -205,6 +318,25 @@ foreach ($explicit in $attempts) {
 }
 Write-Host "Registered. From a Windows machine that can reach this host: Invoke-Command -ComputerName $env:COMPUTERNAME -ConfigurationName HvDashCollector -ScriptBlock { Get-Command }"
 
+# ---- workgroup: test the finished endpoint exactly as the appliance will use it
+if ($isLocal -and -not $SkipSelfTest -and -not $WhatIfPreference) {
+    if (-not $ConnectPassword) {
+        $ConnectPassword = Read-Host -AsSecureString "Password of '$ConnectUser', to test the endpoint from this host (press Enter to skip the test)"
+        if ($ConnectPassword -and $ConnectPassword.Length -eq 0) { $ConnectPassword = $null }
+    }
+    if ($ConnectPassword) {
+        Write-Host ''
+        Write-Host "Testing the endpoint from this host as $env:COMPUTERNAME\$ConnectUser (the same calls the appliance makes):"
+        try {
+            Test-HvDashEndpointEndToEnd "$env:COMPUTERNAME\$ConnectUser" $ConnectPassword $expectedFunctionNames
+        } catch {
+            Write-Warning "The self-test itself failed to run: $($_.Exception.Message)"
+        }
+    } else {
+        Write-Host 'The endpoint was not tested (no password given). The appliance''s Test button, or "uappctl run hyperv-dashboard poll", will show whether it works.'
+    }
+}
+
 # ---- workgroup: an HTTPS listener with a certificate the appliance can be told to trust
 if ($isLocal -and $ConfigureHttps) {
     $names = @($DnsName)
@@ -212,37 +344,70 @@ if ($isLocal -and $ConfigureHttps) {
     $cn  = $names[0]
     $san = (($names | ForEach-Object { "DNS=$_" }) -join '&')
     if ($IPAddress) { $san += "&IPAddress=$IPAddress" }
+    $shown = @(@($names) + @($IPAddress) | Where-Object { $_ })
+    # The certificate's friendly name carries the names it was made for, so a later run can tell whether it still matches what is being asked for now.
+    $friendly = 'HvDash WinRM: ' + ((@($shown | ForEach-Object { $_.ToLowerInvariant() }) | Sort-Object -Unique) -join ', ')
 
-    $existing = @(Get-ChildItem WSMan:\localhost\Listener | Where-Object { $_.Keys -contains 'Transport=HTTPS' })
-    if ($existing.Count -gt 0) {
-        Write-Warning 'An HTTPS WinRM listener already exists and is left as it is. If its certificate is not one the appliance trusts, paste that certificate (or its CA) into the appliance, or remove the listener and run this again.'
-    } elseif ($PSCmdlet.ShouldProcess('WinRM HTTPS on port 5986', 'Create a certificate, a listener and a firewall rule')) {
+    # What is there now? An HTTPS listener is kept only if it is still good; one whose certificate was deleted, has expired or does not carry the
+    # names and address asked for is replaced. (A certificate this installer did not make is left alone unless -ReplaceHttpsListener is given.)
+    $reuse = $null
+    $foreign = $null
+    $replace = @()
+    foreach ($l in @(Get-HvDashHttpsListeners)) {
+        if (-not $l.Certificate) {
+            $replace += [pscustomobject]@{ Listener = $l; Why = 'its certificate no longer exists (it was deleted)' }
+        } elseif ($l.Certificate.FriendlyName -like 'HvDash WinRM*') {
+            if ($l.Certificate.FriendlyName -ne $friendly) {
+                $replace += [pscustomobject]@{ Listener = $l; Why = "its certificate was made for different names ('$($l.Certificate.FriendlyName)', now wanted: '$friendly')" }
+            } elseif ($l.Certificate.NotAfter -le (Get-Date).AddDays(30)) {
+                $replace += [pscustomobject]@{ Listener = $l; Why = "its certificate expires on $($l.Certificate.NotAfter.ToString('yyyy-MM-dd'))" }
+            } else {
+                $reuse = $l.Certificate
+            }
+        } elseif ($ReplaceHttpsListener) {
+            $replace += [pscustomobject]@{ Listener = $l; Why = "it uses a certificate this installer did not make ('$($l.Certificate.Subject)') and -ReplaceHttpsListener was given" }
+        } else {
+            $foreign = $l.Certificate
+        }
+    }
+
+    foreach ($r in $replace) {
+        if ($PSCmdlet.ShouldProcess("the HTTPS WinRM listener ($($r.Listener.Thumbprint))", "Remove it: $($r.Why)")) {
+            Remove-Item -LiteralPath $r.Listener.Path -Recurse -Force
+            Write-Host "Removed the HTTPS listener: $($r.Why)."
+        }
+    }
+    if ($replace.Count -gt 0 -and -not $WhatIfPreference) {
+        # Certificates this installer made earlier and that no listener uses any more.
+        Get-ChildItem Cert:\LocalMachine\My -ErrorAction SilentlyContinue | Where-Object { $_.FriendlyName -like 'HvDash WinRM*' -and ($reuse -eq $null -or $_.Thumbprint -ne $reuse.Thumbprint) } | Remove-Item -ErrorAction SilentlyContinue
+    }
+
+    $cert = $null
+    if ($reuse) {
+        $cert = $reuse
+        Write-Host "The existing HTTPS listener already uses a good certificate for: $($shown -join ', ') (expires $($cert.NotAfter.ToString('yyyy-MM-dd'))). It is kept."
+    } elseif ($foreign) {
+        Write-Warning "An HTTPS WinRM listener that uses a certificate this installer did not make ('$($foreign.Subject)') is left as it is. If the appliance does not trust it, press ""Check certificate"" on the appliance, or run this again with -ReplaceHttpsListener to replace it with one made for: $($shown -join ', ')."
+        $cert = $foreign
+    } elseif ($PSCmdlet.ShouldProcess('WinRM HTTPS on port 5986', "Create a certificate for $($shown -join ', '), a listener and a firewall rule")) {
         # -DnsName and a custom subject alternative name cannot be combined, so the names go in the extension too.
-        $cert = New-SelfSignedCertificate -Subject "CN=$cn" -FriendlyName 'HvDash WinRM' `
+        $cert = New-SelfSignedCertificate -Subject "CN=$cn" -FriendlyName $friendly `
             -TextExtension @("2.5.29.17={text}$san", '2.5.29.37={text}1.3.6.1.5.5.7.3.1') `
             -CertStoreLocation Cert:\LocalMachine\My -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 -NotAfter (Get-Date).AddYears(5)
         New-WSManInstance -ResourceURI winrm/config/Listener -SelectorSet @{ Transport = 'HTTPS'; Address = '*' } `
             -ValueSet @{ Hostname = $cn; CertificateThumbprint = $cert.Thumbprint } | Out-Null
+    }
 
+    if ($cert -and -not $WhatIfPreference) {
         $rule = @{ DisplayName = 'HvDash WinRM HTTPS (5986)'; Direction = 'Inbound'; Protocol = 'TCP'; LocalPort = 5986; Action = 'Allow' }
         if ($AllowFrom) { $rule.RemoteAddress = $AllowFrom }
-        if (-not (Get-NetFirewallRule -DisplayName $rule.DisplayName -ErrorAction SilentlyContinue)) { New-NetFirewallRule @rule | Out-Null }
-
-        $pemDir  = 'C:\ProgramData\HvDash'
-        New-Item -ItemType Directory -Path $pemDir -Force | Out-Null
-        $pemPath = Join-Path $pemDir "hvdash-$($env:COMPUTERNAME).pem"
-        $b64 = [Convert]::ToBase64String($cert.RawData, [Base64FormattingOptions]::InsertLineBreaks)
-        "-----BEGIN CERTIFICATE-----`r`n$b64`r`n-----END CERTIFICATE-----" | Set-Content -Path $pemPath -Encoding ascii
-        # The same fingerprint the appliance's "Check certificate" shows, so the two can be compared before the certificate is trusted.
-        $fingerprint = [System.BitConverter]::ToString([System.Security.Cryptography.SHA256]::Create().ComputeHash($cert.RawData)).Replace('-', ':')
-
-        $shown = (@($names) + @($IPAddress)) | Where-Object { $_ }
-        Write-Host ''
-        Write-Host "HTTPS listener created for: $($shown -join ', '). Certificate saved to $pemPath"
-        Write-Host "SHA-256 fingerprint: $fingerprint"
-        Write-Host 'On the appliance, Hyper-V > Nodes, either press "Check certificate" next to this host and compare that fingerprint, or paste this into "CA certificate to trust":'
-        Write-Host ''
-        Get-Content $pemPath | Write-Host
+        if (Get-NetFirewallRule -DisplayName $rule.DisplayName -ErrorAction SilentlyContinue) {
+            if ($AllowFrom) { Set-NetFirewallRule -DisplayName $rule.DisplayName -RemoteAddress $AllowFrom }      # a later run's address wins
+        } else {
+            New-NetFirewallRule @rule | Out-Null
+        }
+        $why = if ($reuse) { "HTTPS listener kept for: $($shown -join ', ')." } elseif ($foreign) { 'The existing HTTPS listener presents this certificate.' } else { "HTTPS listener created for: $($shown -join ', ')." }
+        Write-HvDashCertificate $cert $why
     }
 }
 

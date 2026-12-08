@@ -2,7 +2,14 @@
     GUID            = 'e0a2a8d6-3b3f-4a78-8f0e-6a1d9c5b7f21'
     Author          = 'HvDash'
     Description     = 'Read-only HvDash collectors. No other commands are exposed.'
-    ModulesToImport = @('HvDash.Node')
+    # A restricted endpoint loads only a few basic modules at the start of a session. The collectors' own code calls commands from the modules
+    # below, so they must be loaded or every collector fails with "CommandNotFoundException". Loading a module does NOT make its commands
+    # available to the person connecting: only the functions listed under VisibleFunctions are. (The installer adds FailoverClusters when the
+    # host has it, and drops any module the host does not have: naming a module that is missing makes every session fail to start.)
+    ModulesToImport = @('HvDash.Node', 'CimCmdlets', 'Hyper-V', 'Storage', 'NetAdapter')
+    # The scan checks that a folder exists and lists the disk files in it. The file system provider is not available in a restricted session
+    # unless it is named here. No command that can read or write files is visible to the person connecting, so this gives them nothing to use.
+    VisibleProviders = @('FileSystem')
     VisibleFunctions = @(
         'Get-HvDashHostState',
         'Get-HvDashVmState',

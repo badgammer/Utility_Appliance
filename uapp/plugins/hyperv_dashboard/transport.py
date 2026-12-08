@@ -195,23 +195,102 @@ def classify(exc: Exception, node: str, conn: Conn) -> TransportError:
     return TransportError("protocol", f"Unexpected error talking to {node}: {name}: {text[:200]}", detail)
 
 
-def _err_text(rec) -> str:
-    """One line from a PowerShell error record (pypsrp's ErrorRecord, or a plain string)."""
-    if isinstance(rec, str):
-        return rec[:300]
-    for attr in ("message", "details_message", "reason"):
-        v = getattr(rec, attr, None)
-        if v:
-            return str(v)[:300]
-    exc = getattr(rec, "exception", None)
+def _clean(text, limit: int) -> str:
+    return " ".join(str(text).split())[:limit]
+
+
+def _exception_message(exc) -> str:
+    """The text of the .NET exception inside a PowerShell error record, in whatever form pypsrp hands it over (a string, an object with a message,
+    or a generic object whose properties are in dictionaries). '' if there is none."""
+    if exc is None:
+        return ""
+    if isinstance(exc, str):
+        return exc
     for attr in ("message", "Message"):
         v = getattr(exc, attr, None)
-        if v:
-            return str(v)[:300]
-    return str(rec)[:300]
+        if isinstance(v, str) and v.strip():
+            return v
+    for bag in ("adapted_properties", "extended_properties"):
+        d = getattr(exc, bag, None)
+        if isinstance(d, dict):
+            for key in ("Message", "message"):
+                v = d.get(key)
+                if isinstance(v, str) and v.strip():
+                    return v
+    v = getattr(exc, "to_string", None)
+    return v if isinstance(v, str) and v.strip() else ""
+
+
+def error_parts(rec) -> tuple:
+    """(text, detail) for one PowerShell error record. `text` leads with the exception's own message ('A parameter cannot be found that matches
+    parameter name First') and ends with the error id in brackets ([NamedParameterNotFound,Select-Object]). Earlier versions returned only the
+    category line ('InvalidArgument: (:) [ForEach-Object], ParameterBindingException'), which hid the one part that says what is wrong.
+    `detail` carries the category line and the script stack trace (module file and line number), for the Collectors page and the log."""
+    if isinstance(rec, str):
+        return _clean(rec, 400), ""
+    exc = _exception_message(getattr(rec, "exception", None))
+    category = str(getattr(rec, "message", "") or getattr(rec, "details_message", "") or getattr(rec, "reason", "") or "")
+    error_id = str(getattr(rec, "fq_error", "") or "")
+    stack = str(getattr(rec, "script_stacktrace", "") or "")
+    main = exc or category or str(rec)
+    text = _clean(main, 380) + (f" [{error_id}]" if error_id and error_id not in main else "")
+    extras = [x for x in (category if category and category != main else "", _clean(stack, 240)) if x]
+    return text, " / ".join(extras)
+
+
+def _err_text(rec) -> str:
+    return error_parts(rec)[0]
 
 
 # ------------------------------------------------------------------ pypsrp
+# Where each command a collector uses comes from. When the endpoint reports one of them as "not found" inside a collector, the cause is almost never a
+# missing command: it is that the endpoint's role definition does not load the module that provides it.
+MODULE_OF = {"Get-CimInstance": "CimCmdlets", "Get-NetAdapter": "NetAdapter",
+             **{c: "Hyper-V" for c in ("Get-VM", "Get-VHD", "Get-VMHardDiskDrive", "Get-VMNetworkAdapterVlan", "Get-VMSnapshot", "Get-VMSwitch", "Get-VMNetworkAdapter")},
+             **{c: "Storage" for c in ("Get-StoragePool", "Get-VirtualDisk", "Get-PhysicalDisk", "Get-StorageJob", "Get-StorageNode", "Get-StorageReliabilityCounter")},
+             **{c: "FailoverClusters" for c in ("Get-Cluster", "Get-ClusterNode", "Get-ClusterGroup", "Get-ClusterSharedVolume", "Get-ClusterSharedVolumeState")}}
+_MISSING_RE = re.compile(r"\(([A-Za-z]+-[A-Za-z]+):String\).*CommandNotFoundException|The term '([A-Za-z]+-[A-Za-z]+)' is not recognized")
+
+# The commands a restricted (JEA) session replaces with cut-down copies, for a module's own code as well as for the person connecting.
+RESTRICTED_PROXIES = ("Select-Object", "Measure-Object", "Get-Command", "Get-Help", "Get-FormatData", "Out-Default", "Clear-Host", "Exit-PSSession")
+_PARAM_RE = re.compile(r"parameter name '([A-Za-z]+)'")
+_PROXY_ID_RE = re.compile(r"(?:NamedParameterNotFound|ParameterBindingValidationException|ParameterArgumentValidationError|CannotConvertArgument)[,:\s]+([A-Za-z]+-[A-Za-z]+)")
+
+
+def missing_command_hint(why: str) -> str:
+    """'. <what it means and what to do>' for a collector error that is a command the endpoint cannot find; '' for any other error."""
+    m = _MISSING_RE.search(why or "")
+    if not m:
+        return ""
+    cmd = m.group(1) or m.group(2)
+    if cmd.startswith("Get-HvDash"):
+        return ". The node module is older than this plugin: run Install-HvDashNode.ps1 from the current node kit"
+    module = MODULE_OF.get(cmd)
+    if module is None:
+        return (f". The endpoint cannot find the command '{cmd}' that the collector uses. The endpoint's role definition (HvDashCollector.psrc) must load the module that provides it "
+                "(ModulesToImport). Download a new Install-HvDash.ps1 from the Nodes page and run it again on that host")
+    return (f". The collector's own code uses '{cmd}' (module {module}), and the endpoint did not load that module: the role definition (HvDashCollector.psrc) must list it under "
+            f"ModulesToImport. A node installed before plugin 1.2.1 does not. Download a new Install-HvDash.ps1 from the Nodes page and run it again on that host, or add '{module}' "
+            "to ModulesToImport in C:\\Program Files\\WindowsPowerShell\\Modules\\HvDash.Node\\RoleCapabilities\\HvDashCollector.psrc (new sessions use it immediately)")
+
+
+def restricted_command_hint(why: str) -> str:
+    """'. <explanation>' when a collector failed because it passed a parameter to one of the commands a restricted endpoint replaces with a cut-down
+    copy ('A parameter cannot be found that matches parameter name First' for Select-Object); '' for any other error. The node module is meant to
+    avoid these commands altogether, so this means the module on that host is older than the appliance's."""
+    text = why or ""
+    param = _PARAM_RE.search(text)
+    proxy = _PROXY_ID_RE.search(text)
+    cmd = proxy.group(1) if proxy else next((c for c in RESTRICTED_PROXIES if f"[{c}]" in text), None)
+    if cmd not in RESTRICTED_PROXIES and not (param and "cannot be found that matches" in text):
+        return ""
+    what = f"'{cmd}'" if cmd in RESTRICTED_PROXIES else "one of the commands a restricted session replaces"
+    extra = f" (it was given -{param.group(1)})" if param else ""
+    return (f". A restricted endpoint replaces {what}{extra} with a cut-down copy that lacks most parameters, and it does so for the node module's own code too, so this works "
+            "at an ordinary prompt and fails only through the endpoint. The module on that host is older than this appliance's (node module 0.3.2 does not use these commands): "
+            "download a new Install-HvDash.ps1 from the Nodes page and run it again on that host")
+
+
 def pick_envelope_text(output: list, cmdlet: str, node: str) -> str:
     """The collector's JSON text out of what the call returned. Normally exactly one string. If something else came back as well (a stray
     object some cmdlet wrote to the output), the envelope is still taken: the LAST string that looks like one, and the extras are logged.
@@ -303,13 +382,17 @@ class _Session:
             self.close()
             raise classify(exc, self.node, self.conn) from exc
         output = list(ps.output or [])
-        errors = [_err_text(e) for e in (getattr(getattr(ps, "streams", None), "error", None) or [])]
+        parts = [error_parts(e) for e in (getattr(getattr(ps, "streams", None), "error", None) or [])]
+        errors = [p[0] for p in parts]
         failed = ps.state == lib.PSInvocationState.FAILED
         if not output or failed:
             why = errors[0] if errors else "the collector produced no output"
             if "is not recognized" in why or "not recognized as the name" in why:
                 why += ". The node module is older than this plugin: run Install-HvDashNode.ps1 from the current node kit"
-            raise TransportError("collector", f"{cmdlet} on {self.node} failed: {why}", " | ".join(errors)[:600])
+            else:
+                why += missing_command_hint(why) or restricted_command_hint(why)
+            detail = " | ".join(errors + [p[1] for p in parts if p[1]])[:900]
+            raise TransportError("collector", f"{cmdlet} on {self.node} failed: {why}", detail)
         self.used = True
         return pick_envelope_text(output, cmdlet, self.node)
 

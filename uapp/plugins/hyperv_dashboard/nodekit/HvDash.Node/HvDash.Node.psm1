@@ -3,6 +3,11 @@
 # snake_case and match the appliance's SQLite columns, so the ingest step is a mechanical upsert.
 # Nothing here changes system state.
 #
+# RULE FOR THIS FILE: do not call Select-Object, Measure-Object, Get-Command, Get-Help, Get-FormatData, Out-Default, Clear-Host or Exit-PSSession.
+# Inside a restricted (JEA) endpoint those eight are replaced, for module code too, by cut-down copies that lack most parameters ('A parameter cannot
+# be found that matches parameter name First'), and they work normally everywhere else, so the problem only shows up on a real host. To take the first
+# item use @(...)[0]; to count use @(...).Count. tests/test_hv_nodekit.py fails if one of them appears here.
+#
 # Every collector takes -Json. With it the envelope is returned as ONE compressed JSON string, which is
 # what the Linux appliance asks for (it cannot rely on PowerShell object serialisation, and a plain string
 # is the same in every remoting client). Without it the envelope is returned as an object, as before, for
@@ -171,11 +176,11 @@ function Get-HvDashClusterState {
         }
     })
     $csvs = @(Get-ClusterSharedVolume | ForEach-Object {
-        $info = $_.SharedVolumeInfo | Select-Object -First 1
+        $info = @($_.SharedVolumeInfo)[0]
         $redir = 'Direct'; $reason = $null
         try {
             $st = @(Get-ClusterSharedVolumeState -Name $_.Name -ErrorAction Stop)
-            $bad = $st | Where-Object { $_.StateInfo -ne 'Direct' } | Select-Object -First 1
+            $bad = @($st | Where-Object { $_.StateInfo -ne 'Direct' })[0]
             if ($bad) {
                 $redir  = [string]$bad.StateInfo
                 $reason = if ($bad.FileSystemRedirectedIOReason -ne 'NotFileSystemRedirected') { [string]$bad.FileSystemRedirectedIOReason }
@@ -224,7 +229,7 @@ function Get-HvDashStorageHealth {
         }
     })
     $vdisks = @(Get-VirtualDisk -ErrorAction SilentlyContinue | ForEach-Object {
-        $pool = $_ | Get-StoragePool -ErrorAction SilentlyContinue | Where-Object { -not $_.IsPrimordial } | Select-Object -First 1
+        $pool = @($_ | Get-StoragePool -ErrorAction SilentlyContinue | Where-Object { -not $_.IsPrimordial })[0]
         [pscustomobject]@{
             virtual_disk_id = $_.UniqueId
             pool_id         = if ($pool) { $pool.UniqueId } else { $null }
@@ -313,7 +318,7 @@ function Get-HvDashVmInventory {
             name             = $vm.Name
             config_path      = $vm.Path
             checkpoint_count = $snap
-            primary_ip       = ($nics.ip_addresses | Select-Object -First 1)
+            primary_ip       = @($nics.ip_addresses)[0]
             disks            = $disks
             nics             = $nics
         }

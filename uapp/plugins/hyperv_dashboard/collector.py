@@ -160,7 +160,7 @@ class Runtime:
                                               res.env.get("bytes"), info.get("host_id"), lane)
                 else:
                     ingest.record_failure(self.conn, t.node, t.collector, t.target, now, res.ms, res.error.kind, res.error.message,
-                                          res.error.connectivity, lane)
+                                          res.error.connectivity, lane, detail=res.error.detail)
                 self.conn.execute("COMMIT")
             except Exception:
                 self.conn.execute("ROLLBACK")

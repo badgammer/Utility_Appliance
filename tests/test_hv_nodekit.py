@@ -24,6 +24,12 @@ PSRC = read("HvDash.Node", "RoleCapabilities", "HvDashCollector.psrc")
 CMDLETS = sorted(s.cmdlet for s in COLLECTORS.values())
 
 
+def shipped_modules():
+    """The modules the shipped role definition loads, in order."""
+    body = re.search(r"ModulesToImport\s*=\s*@\(([^)]*)\)", re.sub(r"(?m)^\s*#.*$", "", PSRC)).group(1)
+    return re.findall(r"'([^']+)'", body)
+
+
 def quoted_list(text, key):
     block = re.search(key + r"\s*=\s*@\((.*?)\)", text, re.S).group(1)
     return sorted(re.findall(r"'([^']+)'", block))
@@ -45,8 +51,9 @@ def test_manifest_role_capability_and_the_appliance_list_the_same_collectors():
 
 def test_the_role_exposes_nothing_but_those_functions():
     body = re.sub(r"(?m)^\s*#.*$", "", PSRC)
-    assert "VisibleCmdlets" not in body and "VisibleExternalCommands" not in body and "VisibleProviders" not in body and "ScriptsToProcess" not in body
-    assert "ModulesToImport = @('HvDash.Node')" in PSRC
+    assert "VisibleCmdlets" not in body and "VisibleExternalCommands" not in body and "ScriptsToProcess" not in body and "VisibleAliases" not in body
+    assert "VisibleProviders = @('FileSystem')" in PSRC                                     # the scan needs it; no visible command can use it
+    assert shipped_modules() == ["HvDash.Node", "CimCmdlets", "Hyper-V", "Storage", "NetAdapter"]
 
 
 @pytest.mark.parametrize("name,spec", sorted(COLLECTORS.items()))
@@ -153,7 +160,7 @@ def test_the_bracket_checker_itself_catches_what_it_is_for():
 
 
 def test_the_module_version_moved_with_the_contract_and_the_installer_reads_it():
-    assert "ModuleVersion     = '0.3.0'" in PSD1
+    assert "ModuleVersion     = '0.3.2'" in PSD1
     assert "Import-PowerShellDataFile" in read("Install-HvDashNode.ps1") and "RunAsAdministrator" in read("Install-HvDashNode.ps1")
 
 
@@ -212,7 +219,7 @@ def test_the_installer_is_cautious_about_what_it_changes():
     assert "SupportsShouldProcess" in INSTALL and INSTALL.count("ShouldProcess(") >= 8
     assert "-not $ConnectPassword -and -not $WhatIfPreference" in INSTALL                 # -WhatIf does not prompt for a password
     assert "already exists; its password is left as it is" in INSTALL
-    assert "An HTTPS WinRM listener already exists and is left as it is" in INSTALL
+    assert "is left as it is. If the appliance does not trust it" in INSTALL                 # a certificate this installer did not make is not replaced unasked
     assert "(Get-Service WinRM).Status -ne 'Running'" in INSTALL and "Enable-PSRemoting -Force -SkipNetworkProfileCheck" in INSTALL
     assert "(Get-PSSessionConfiguration -Name HvDashCollector).Permission" in INSTALL and "ShowSecurityDescriptorUI" in INSTALL
 
@@ -310,7 +317,7 @@ def test_the_installer_proves_the_role_definition_is_findable_before_it_register
 
 def test_a_workgroup_install_asks_windows_what_the_endpoint_grants_and_falls_back_to_the_files_full_path():
     assert "Get-PSSessionCapability -ConfigurationName HvDashCollector -Username $User" in INSTALL
-    assert "$expectedFunctions = @((Import-PowerShellDataFile (Join-Path $src 'HvDash.Node.psd1')).FunctionsToExport).Count" in INSTALL
+    assert "$expectedFunctionNames = @((Import-PowerShellDataFile (Join-Path $src 'HvDash.Node.psd1')).FunctionsToExport)" in INSTALL and "$expectedFunctions = $expectedFunctionNames.Count" in INSTALL
     assert "if ($isLocal) { @($false, $true) } else { @($false) }" in INSTALL                 # a fallback only where it can be verified
     assert "@{ RoleCapabilityFiles = $roleFile }" in INSTALL and "@{ RoleCapabilities = $roleName }" in INSTALL
     assert "if ($check.Error -notmatch 'role capabilit')" in INSTALL                          # any other failure is reported, not 'fixed' by re-registering
@@ -328,3 +335,260 @@ def test_the_plugin_guide_documents_the_node_states_and_the_certificate_tools():
     for needle in ("When a node shows no data", "answering, but no data is arriving", "connected, waiting for the first data", "Certificates (Check certificate",
                    "Trust this certificate", "OpenSSL does not take someone else's certificate", "172.18.0.19", "`172`", "appliance's Linux console", "Nodes that need attention"):
         assert needle in guide, needle
+
+
+# ------------------------------------------------------------------ the module must not call the commands a restricted (JEA) endpoint replaces
+# Found on a real host: Get-HvDashVmInventory failed through the endpoint with "A parameter cannot be found that matches parameter name 'First'"
+# (NamedParameterNotFound,Select-Object) although it worked at an ordinary prompt. A restricted endpoint replaces eight commands with cut-down copies,
+# for module code too. There is no PowerShell here, so the rule is enforced from the module's source: none of the eight may appear at all.
+RESTRICTED = ("Select-Object", "Measure-Object", "Get-Command", "Get-Help", "Get-FormatData", "Out-Default", "Clear-Host", "Exit-PSSession")
+BROKEN_UTILITY_FUNCTIONS = ("ConvertFrom-SddlString", "Format-Hex", "Get-FileHash", "Import-PowerShellDataFile", "New-Guid", "New-TemporaryFile")
+
+
+def code_of(text):
+    text = re.sub(r"<#.*?#>", "", text, flags=re.S)
+    text = re.sub(r"(?m)^\s*#.*$", "", text)
+    return re.sub(r"'(?:[^']|'')*'", "''", text)
+
+
+def restricted_calls(code):
+    """[(command, line text)] for every use of a restricted-proxy command (or an alias of one) in `code`."""
+    aliases = {"select": "Select-Object", "measure": "Measure-Object", "gcm": "Get-Command"}
+    found = []
+    for line in code.splitlines():
+        for cmd in RESTRICTED:
+            if re.search(r"(?<![\w-])" + re.escape(cmd) + r"(?![\w-])", line):
+                found.append((cmd, line.strip()))
+        for alias, cmd in aliases.items():
+            if re.search(r"\|\s*" + alias + r"(\s|$)", line):
+                found.append((cmd, line.strip()))
+    return found
+
+
+def test_the_module_calls_none_of_the_commands_a_restricted_endpoint_replaces():
+    assert restricted_calls(code_of(PSM1)) == []
+
+
+def test_the_rule_check_catches_each_form_the_bug_can_take():
+    for line in ("$x | Select-Object -First 1", "$x | select -first 1", "($a | Measure-Object).Count", "Get-Command -All", "$x | Get-Help", "Get-FormatData", "Out-Default",
+                 "Clear-Host", "Exit-PSSession", "$a | gcm Foo"):
+        assert restricted_calls(code_of(line)), line
+    for fine in ("@($x)[0]", "@($x).Count", "$x | Where-Object { $_ }", "$x | ForEach-Object { 1 }", "$selected = 1", "# Select-Object is described here", "'Select-Object' in a string"):
+        assert restricted_calls(code_of(fine)) == [], fine
+
+
+def test_the_places_that_used_select_object_first_now_use_an_index_and_still_yield_null_when_empty():
+    for line in ("$info = @($_.SharedVolumeInfo)[0]", "$bad = @($st | Where-Object { $_.StateInfo -ne 'Direct' })[0]",
+                 "$pool = @($_ | Get-StoragePool -ErrorAction SilentlyContinue | Where-Object { -not $_.IsPrimordial })[0]", "primary_ip       = @($nics.ip_addresses)[0]"):
+        assert line in PSM1, line
+    assert "Set-StrictMode" not in PSM1                      # an out-of-range index on an array reads as $null; the module does not enable strict mode anyway
+
+
+def test_the_module_does_not_use_the_utility_functions_that_disappear_inside_a_restricted_module():
+    """With VisibleFunctions in the role definition, six functions of Microsoft.PowerShell.Utility vanish for module code (a documented JEA bug)."""
+    code = code_of(PSM1)
+    assert [f for f in BROKEN_UTILITY_FUNCTIONS if re.search(r"(?<![\w-])" + re.escape(f) + r"(?![\w-])", code)] == []
+
+
+def test_the_rule_is_written_at_the_top_of_the_module_for_whoever_edits_it_next():
+    head = PSM1[:PSM1.index("$script:SchemaVersion")]
+    assert "RULE FOR THIS FILE" in head and "Select-Object" in head and "@(...)[0]" in head and "tests/test_hv_nodekit.py" in head
+
+
+# ------------------------------------------------------------------ the endpoint must load the modules the collectors' own code needs
+DEFAULT_LOADED = {      # in modules a restricted session loads by itself (Microsoft.PowerShell.Core/Diagnostics/Host/Management/Security/Utility, WSMan.Management)
+    "Get-ChildItem", "Test-Path", "Get-Date", "New-Object", "Where-Object", "ForEach-Object", "Sort-Object", "ConvertTo-Json",
+    "Get-Item", "Join-Path", "Get-Content", "Export-ModuleMember", "Import-Module", "Write-Error", "Write-Warning", "Write-Verbose"}
+OWN = {"New-Envelope", "Out-HvDashResult", "Get-OptionalClusterNode", "Get-NodeDrainText", "Test-HvDashScanFolder", "ConvertTo-PhysicalDiskRow", "ConvertTo-Epoch"}
+
+
+def commands_the_module_calls():
+    return sorted(set(re.findall(r"(?<![\w-])([A-Z][a-z]+-[A-Z][A-Za-z]+)", code_of(PSM1))))
+
+
+def test_every_command_the_module_calls_comes_from_a_module_the_endpoint_loads():
+    loaded = set(shipped_modules()) | {"FailoverClusters"}          # the installer adds FailoverClusters when the host has it
+    problems = []
+    for cmd in commands_the_module_calls():
+        if cmd.startswith("Get-HvDash") or cmd in OWN or cmd in DEFAULT_LOADED:
+            continue
+        module = transport.MODULE_OF.get(cmd)
+        if module is None:
+            problems.append(f"{cmd}: which module provides it? Add it to transport.MODULE_OF (and the role definition) or to DEFAULT_LOADED in this test")
+        elif module not in loaded:
+            problems.append(f"{cmd} comes from {module}, which the role definition does not load")
+    assert problems == []
+
+
+def test_the_commands_that_started_failing_on_a_real_host_are_covered():
+    modules = set(shipped_modules())
+    for cmd, module in (("Get-CimInstance", "CimCmdlets"), ("Get-VM", "Hyper-V"), ("Get-StoragePool", "Storage"), ("Get-NetAdapter", "NetAdapter")):
+        assert cmd in commands_the_module_calls() and transport.MODULE_OF[cmd] == module and module in modules, cmd
+
+
+def test_failover_clusters_is_not_in_the_shipped_list_because_a_missing_module_stops_every_session():
+    assert "FailoverClusters" not in shipped_modules()
+    assert "FailoverClusters" in INSTALL and "'FailoverClusters' | Where-Object { $declared -notcontains $_ }" in INSTALL
+
+
+def installer_role_regex():
+    m = re.search(r"\$updated = \$original -replace '([^']+)', \('([^']+)' \+ \$list \+ '([^']*)'\)", INSTALL)
+    assert m, "the installer's rewrite of ModulesToImport was not found"
+    return m.group(1), m.group(2), m.group(3)
+
+
+def shipped_modules_of(text):
+    body = re.search(r"ModulesToImport\s*=\s*@\(([^)]*)\)", re.sub(r"(?m)^\s*#.*$", "", text)).group(1)
+    return re.findall(r"'([^']+)'", body)
+
+
+def rewrite_like_the_installer(text, available):
+    pattern, head, tail = installer_role_regex()
+    declared = shipped_modules_of(text)
+    want = declared + [m for m in ("FailoverClusters",) if m not in declared]
+    keep = [m for m in want if m == "HvDash.Node" or m in available]
+    lst = ", ".join(f"'{m}'" for m in keep)
+    return re.sub(pattern.replace("(?m)", ""), head.replace("${1}", r"\g<1>") + lst + tail, text, flags=re.M), keep
+
+
+@pytest.mark.parametrize("available,expected", [
+    ({"CimCmdlets", "Hyper-V", "Storage", "NetAdapter"}, ["HvDash.Node", "CimCmdlets", "Hyper-V", "Storage", "NetAdapter"]),
+    ({"CimCmdlets", "Hyper-V", "Storage", "NetAdapter", "FailoverClusters"}, ["HvDash.Node", "CimCmdlets", "Hyper-V", "Storage", "NetAdapter", "FailoverClusters"]),
+    ({"CimCmdlets", "Storage", "NetAdapter"}, ["HvDash.Node", "CimCmdlets", "Storage", "NetAdapter"]),
+    (set(), ["HvDash.Node"]),
+])
+def test_the_installers_rewrite_of_the_module_list_keeps_only_modules_the_host_has(available, expected):
+    for text in (PSRC, PSRC.replace("\n", "\r\n")):
+        new, keep = rewrite_like_the_installer(text, available)
+        assert keep == expected and shipped_modules_of(new) == expected
+        assert "VisibleFunctions" in new and "VisibleProviders = @('FileSystem')" in new and new.count("ModulesToImport") == text.count("ModulesToImport")
+        assert new.rstrip().endswith("}") and new.count("@(") == text.count("@(") and new.count(")") == text.count(")")
+
+
+def test_the_installer_writes_the_module_list_after_the_copy_and_before_registering_and_restores_the_file_on_a_mismatch():
+    assert INSTALL.index("Remove-Item -LiteralPath $dest") < INSTALL.index("$mods = Set-HvDashRoleModules $roleFile") < INSTALL.index("Register-PSSessionConfiguration -Name HvDashCollector")
+    fn = re.search(r"function Set-HvDashRoleModules \{(.*?)\n\}\n", INSTALL, re.S).group(1)
+    assert "if ($m -eq 'HvDash.Node' -or (Get-Module -ListAvailable -Name $m" in fn
+    assert "Import-PowerShellDataFile -Path $RoleFile" in fn and "if (($check -join ',') -ne ($keep -join ','))" in fn
+    assert "WriteAllText($RoleFile, $original" in fn and "The original file was restored" in fn
+    assert "New-Object System.Text.ASCIIEncoding" in fn
+    assert "-Name $m" in fn and "Hyper-V" not in re.sub(r"(?m)^\s*#.*$", "", fn)
+    assert "is not installed on this host, which is normal for a host that is not in a cluster" in INSTALL
+
+
+# ------------------------------------------------------------------ the installer tests the finished endpoint the way the appliance uses it
+def test_the_self_test_runs_every_collector_and_tries_commands_that_must_be_refused():
+    fn = re.search(r"function Test-HvDashEndpointEndToEnd \{(.*?)\n\}\n", INSTALL, re.S).group(1)
+    assert "New-PSSession -ComputerName localhost -ConfigurationName HvDashCollector -Credential $cred" in fn
+    assert "foreach ($fn in $Functions)" in fn and "StartsWith('{\"schema\"')" in fn and "-Json" in fn
+    assert "'Get-VM', 'Get-CimInstance -ClassName Win32_OperatingSystem', 'Get-Process', 'Get-ChildItem C:\\'" in fn
+    assert "The endpoint also ALLOWS" in fn and "Self-test passed" in fn
+    assert "if ($fn -eq 'Get-HvDashVhdScan') { \"$fn -Folder 'C:\\ProgramData\\Microsoft\\Windows\\Hyper-V' -Json\" }" in fn
+    from uapp.plugins.hyperv_dashboard import model
+    assert model.check_scan_folder("C:\\ProgramData\\Microsoft\\Windows\\Hyper-V", "C:") == ""
+    assert "Remove-PSSession $session" in fn and "finally {" in fn
+    assert INSTALL.count("Test-HvDashEndpointEndToEnd") == 2 and "$expectedFunctionNames" in INSTALL
+
+
+def test_the_self_test_is_never_fatal_and_never_runs_when_it_should_not():
+    call = INSTALL[INSTALL.index("if ($isLocal -and -not $SkipSelfTest -and -not $WhatIfPreference) {"):INSTALL.index("# ---- workgroup: an HTTPS listener")]
+    assert "try {" in call and "catch {" in call and "The self-test itself failed to run" in call and "throw" not in call
+    assert "Read-Host -AsSecureString" in call and "press Enter to skip" in call and "-not $ConnectPassword" in call
+    fn = re.search(r"function Test-HvDashEndpointEndToEnd \{(.*?)\n\}\n", INSTALL, re.S).group(1)
+    assert fn.count("throw") == 0 and "return" in fn and "Write-Warning \"Could not open the endpoint" in fn
+    assert "[Parameter(ParameterSetName = 'Local')][switch]$SkipSelfTest" in INSTALL
+
+
+# ------------------------------------------------------------------ an existing HTTPS listener is inspected, not ignored
+def https_block():
+    return INSTALL[INSTALL.index("if ($isLocal -and $ConfigureHttps) {"):INSTALL.index("if ($isLocal) {\n    $target")]
+
+
+def test_a_listener_whose_certificate_was_deleted_is_replaced_and_so_is_a_stale_one_the_installer_made():
+    b = https_block()
+    assert "if (-not $l.Certificate) {" in b and "its certificate no longer exists (it was deleted)" in b
+    assert "$l.Certificate.FriendlyName -like 'HvDash WinRM*'" in b and "$l.Certificate.FriendlyName -ne $friendly" in b and "was made for different names" in b
+    assert "$l.Certificate.NotAfter -le (Get-Date).AddDays(30)" in b and "$reuse = $l.Certificate" in b
+    assert "$friendly = 'HvDash WinRM: ' + " in b and "Sort-Object -Unique" in b and "-FriendlyName $friendly" in b
+
+
+def test_a_certificate_the_installer_did_not_make_is_only_replaced_when_asked():
+    b = https_block()
+    assert b.index("elseif ($ReplaceHttpsListener)") < b.index("$foreign = $l.Certificate")
+    assert "is left as it is" in b and "-ReplaceHttpsListener" in b
+    assert b.count("Remove-Item -LiteralPath $r.Listener.Path") == 1 and "foreach ($r in $replace)" in b
+    assert "Where-Object { $_.FriendlyName -like 'HvDash WinRM*'" in b
+
+
+def test_a_good_listener_is_kept_and_its_certificate_is_still_printed_and_whatif_says_what_it_would_do():
+    b = https_block()
+    assert "It is kept." in b and "Write-HvDashCertificate $cert $why" in b
+    assert b.index("$reuse = $l.Certificate") < b.index("New-SelfSignedCertificate")
+    assert "$PSCmdlet.ShouldProcess(\"the HTTPS WinRM listener" in b and "\"Remove it: $($r.Why)\"" in b
+    assert "$PSCmdlet.ShouldProcess('WinRM HTTPS on port 5986', \"Create a certificate for $($shown -join ', ')" in b
+    assert "if ($cert -and -not $WhatIfPreference) {" in b
+
+
+def test_the_firewall_rule_follows_a_later_run_and_the_removal_happens_before_the_new_listener_is_created():
+    b = https_block()
+    assert "Set-NetFirewallRule -DisplayName $rule.DisplayName -RemoteAddress $AllowFrom" in b
+    assert b.index("Remove-Item -LiteralPath $r.Listener.Path") < b.index("New-WSManInstance")
+    assert "-ValueSet @{ Hostname = $cn; CertificateThumbprint = $cert.Thumbprint }" in b
+
+
+def test_the_listener_reader_handles_a_certificate_that_is_gone():
+    fn = re.search(r"function Get-HvDashHttpsListeners \{(.*?)\n\}\n", INSTALL, re.S).group(1)
+    assert "$_.Keys -contains 'Transport=HTTPS'" in fn and "CertificateThumbprint" in fn and "Cert:\\LocalMachine\\My" in fn
+    assert "$cert = $null" in fn and "if ($thumb) {" in fn
+
+
+# ------------------------------------------------------------------ commands printed in the guides must do what they say
+GUIDE = open(os.path.join(KIT, "SETUP.md")).read()
+OLD_ROLE = ("@{\n    GUID            = 'e0a2a8d6-3b3f-4a78-8f0e-6a1d9c5b7f21'\n    Author          = 'HvDash'\n    Description     = 'Read-only HvDash collectors. No other commands are exposed.'\n"
+            "    ModulesToImport = @('HvDash.Node')\n    VisibleFunctions = @(\n        'Get-HvDashHostState'\n    )\n}\n")
+
+
+def test_no_guide_or_script_pipes_a_data_file_into_select_object_expandproperty():
+    """Import-PowerShellDataFile returns a HASHTABLE: Select-Object -ExpandProperty reads properties, not hashtable keys, so it fails whatever the file says."""
+    docs = os.path.join(os.path.dirname(transport.__file__), "..", "..", "..", "docs", "HYPERV-DASHBOARD.md")
+    for name, text in (("SETUP.md", GUIDE), ("HYPERV-DASHBOARD.md", open(docs).read()), ("installer", INSTALL)):
+        for line in text.splitlines():
+            if "Import-PowerShellDataFile" in line:
+                assert "ExpandProperty" not in line and not re.search(r"Import-PowerShellDataFile[^|]*\|\s*Select-Object", line), (name, line)
+    assert "(Import-PowerShellDataFile $f).ModulesToImport -join ', '" in GUIDE and "(Import-PowerShellDataFile $f).VisibleProviders -join ', '" in GUIDE
+
+
+def guide_repair_patterns():
+    block = GUIDE[GUIDE.index("This works whatever the file says now"):]
+    block = block[:block.index("```\n", block.index("```powershell"))]
+    pattern = re.search(r"-replace '(\(\?m\)\^\(\\s\*ModulesToImport\\s\*=\\s\*\)@\\\(\[\^\)\]\*\\\))', ", block).group(1)
+    modules = re.search(r'"`\$1@\((.*?)\)"', block).group(1)
+    return pattern, re.findall(r"'([^']+)'", modules), block
+
+
+@pytest.mark.parametrize("text", [OLD_ROLE, OLD_ROLE.replace("\n", "\r\n"), PSRC, PSRC.replace("\n", "\r\n")], ids=["old", "old-crlf", "shipped", "shipped-crlf"])
+def test_the_repair_in_the_guide_fixes_an_old_role_file_leaves_a_good_one_and_is_safe_to_run_twice(text):
+    pattern, modules, block = guide_repair_patterns()
+    assert modules == shipped_modules() and "Set-Content $f $t -Encoding Ascii" in block
+    lst = "@(" + ", ".join(f"'{m}'" for m in modules) + ")"
+
+    def run(t):
+        t = re.sub(pattern, lambda m: m.group(1) + lst, t)
+        if "VisibleProviders" not in t:
+            t = re.sub(r"(?m)^(\s*ModulesToImport[^\r\n]*)", lambda m: m.group(1) + "\r\n    VisibleProviders = @('FileSystem')", t)
+        return t
+    once = run(text)
+    assert shipped_modules_of(once) == shipped_modules() and once.count("VisibleProviders =") == 1 and "VisibleFunctions" in once
+    assert run(once) == once
+    assert block.count("$t -notmatch 'VisibleProviders'") == 1
+
+
+def test_the_guides_document_the_restricted_command_rule_and_the_new_installer_behaviour():
+    docs = open(os.path.join(os.path.dirname(transport.__file__), "..", "..", "..", "docs", "HYPERV-DASHBOARD.md")).read()
+    for needle in ("parameter name 'First'", "NamedParameterNotFound,Select-Object", "cut-down copies", "Select-Object", "Measure-Object", "Node module 0.3.2", "section 8"):
+        assert needle in docs or needle in GUIDE, needle
+    for needle in ("Running it again is safe", "-ReplaceHttpsListener", "-SkipSelfTest", "CommandNotFoundException", "ModulesToImport", "(Import-PowerShellDataFile $f).ModulesToImport",
+                   "### 8. If one collector fails", "### 9. Check the lockdown"):
+        assert needle in GUIDE, needle
+    for needle in ("tests the finished endpoint from the host", "loads the modules the collectors need", "replaces its own stale HTTPS certificate"):
+        assert needle in docs, needle

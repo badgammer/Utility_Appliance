@@ -511,7 +511,7 @@ def record_success(conn, node: str, collector: str, target: str, now: int, ms: i
 
 
 def record_failure(conn, node: str, collector: str, target: str, now: int, ms: int, kind: str, message: str,
-                   connectivity: bool, lane: str = "fast") -> None:
+                   connectivity: bool, lane: str = "fast", detail: str = "") -> None:
     if connectivity:
         conn.execute("INSERT INTO node_status (node, reachable, checked, last_attempt, fail_count, last_error, error_kind) "
                      "VALUES (?, 0, 1, ?, 1, ?, ?) ON CONFLICT(node) DO UPDATE SET reachable=0, checked=1, last_attempt=excluded.last_attempt, "
@@ -529,7 +529,7 @@ def record_failure(conn, node: str, collector: str, target: str, now: int, ms: i
                  "last_ms=excluded.last_ms, fail_count=fail_count+1, fail_streak=fail_streak+1, last_error=excluded.last_error, "
                  "error_kind=excluded.error_kind", (node, collector, target, now, ms, message[:500], kind))
     conn.execute("INSERT INTO collector_run (collector, tier, target_host, started_at, duration_ms, success, error) VALUES (?, ?, ?, ?, ?, 0, ?)",
-                 (collector, lane, node, now, ms, f"{kind}: {message}"[:500]))
+                 (collector, lane, node, now, ms, (f"{kind}: {message}" + (f" ({detail})" if detail else ""))[:1200]))
 
 
 # ------------------------------------------------------------------ housekeeping that belongs with the data

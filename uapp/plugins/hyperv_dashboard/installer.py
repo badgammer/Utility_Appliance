@@ -200,7 +200,9 @@ def describe(p: Params) -> list:
                 f"  and runs as the group-managed service account  {p.gmsa}"]
     lines = ["A single host in a workgroup (no domain):",
              f"  creates a local user ({p.connect_user or 'hvdash-conn'}) and the local group HvDash-Collectors, and registers the endpoint so only that group may open it",
-             "  runs the endpoint as a temporary virtual account in the 'Hyper-V Administrators' group only (add -Elevate to also add 'Administrators')"]
+             "  runs the endpoint as a temporary virtual account in the 'Hyper-V Administrators' group only (add -Elevate to also add 'Administrators')",
+             "  loads the modules the collectors need (Hyper-V, Storage, NetAdapter, CIM, and Failover Clustering if the host has it) without exposing their commands",
+             "  tests the finished endpoint from this host (asks for the connect account's password; -SkipSelfTest to skip)"]
     if p.https:
         who = ", ".join(p.dns + ([p.ip] if p.ip else [])) or "this computer's name"
         lines += [f"  creates a self-signed certificate for: {who}", "  creates an HTTPS WinRM listener on port 5986 and a firewall rule"
@@ -259,6 +261,8 @@ def build(p: Params, plugin_version: str = "") -> bytes:
     if local:
         add(".PARAMETER Elevate         Also put the endpoint's temporary account in 'Administrators'. Only if the storage information comes back empty.")
         add(".PARAMETER EnablePSRemoting  Run Enable-PSRemoting first (a host where WinRM has never been set up).")
+        add(".PARAMETER ReplaceHttpsListener  Replace an HTTPS listener whose certificate this installer did not make (one it made is replaced by itself when it is missing, expiring or for other names).")
+        add(".PARAMETER SkipSelfTest    Do not test the finished endpoint from this host. (The test asks for the connect account's password, unless the account was just created.)")
     add("#>")
     add("[CmdletBinding()]")
     add("param(")
@@ -266,7 +270,9 @@ def build(p: Params, plugin_version: str = "") -> bytes:
     if local:
         add("    [string]$ExtractTo,")
         add("    [switch]$Elevate,")
-        add("    [switch]$EnablePSRemoting")
+        add("    [switch]$EnablePSRemoting,")
+        add("    [switch]$ReplaceHttpsListener,")
+        add("    [switch]$SkipSelfTest")
     else:
         add("    [string]$ExtractTo")
     add(")")
@@ -280,6 +286,8 @@ def build(p: Params, plugin_version: str = "") -> bytes:
     if local:
         add("if ($Elevate) { $install['Elevate'] = $true }")
         add("if ($EnablePSRemoting) { $install['EnablePSRemoting'] = $true }")
+        add("if ($ReplaceHttpsListener) { $install['ReplaceHttpsListener'] = $true }")
+        add("if ($SkipSelfTest) { $install['SkipSelfTest'] = $true }")
     add("")
     add("$payload = @'")
     out.extend(chunks)

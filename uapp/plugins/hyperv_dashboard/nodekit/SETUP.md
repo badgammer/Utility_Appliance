@@ -53,6 +53,12 @@ If Windows refuses to run it because it came from the Internet: `Unblock-File .\
 It has two extra switches: `-Elevate` and `-EnablePSRemoting` (see below), and `-ExtractTo C:\HvDash` unpacks the kit without installing anything.
 The file contains no password; it asks for the new local account's password on the host. Then go to step 3.
 
+**Running it again is safe, and is how a certificate is replaced.** The installer looks at the HTTPS listener that is already there. A listener whose certificate it made, that is still valid for
+more than 30 days and carries exactly the names and address you ask for now, is **kept** (and its certificate and fingerprint printed again). One whose certificate was **deleted**, has
+**expired or is about to**, or was made for **different names** (for example you now give an `-IPAddress` the first one did not have) is **removed and replaced**, together with the old
+certificate. A listener using a certificate it did **not** make is left alone, with a warning, unless you add `-ReplaceHttpsListener`. `-WhatIf` shows which of these it would do. You do not need
+to delete anything by hand first.
+
 **Or by hand**, from this kit's folder. Use `-WhatIf` first. Registering the endpoint restarts WinRM briefly.
 
 ```powershell
@@ -136,7 +142,53 @@ Get-PSSessionCapability -ConfigurationName HvDashCollector -Username "$env:COMPU
 ```
 You should see all the `Get-HvDash...` functions. If the command still says it cannot find the role capability, run `Restart-Service WinRM` and try again.
 
-### 7. Check the lockdown (optional, from a Windows machine)
+### 7. If the appliance says "answering, but no data is arriving" and the errors say `CommandNotFoundException`
+
+Example: `Get-HvDashHostState on ... failed: ObjectNotFound: (Get-CimInstance:String) [Get-HvDashHostState], CommandNotFoundException`. The command exists on the host and works at a normal
+prompt. The cause is that a restricted (JEA) endpoint loads only a few basic modules at the start of a session, and the collectors' own code needs others (`CimCmdlets` for
+`Get-CimInstance`, `Hyper-V` for `Get-VM`, `Storage` for `Get-StoragePool`, `NetAdapter`, and `FailoverClusters` on a cluster node). They must be named in the role definition's
+`ModulesToImport`. Naming them does **not** make their commands available to the person connecting: only the `Get-HvDash...` functions are.
+
+**Fix: download a new `Install-HvDash.ps1` (plugin 1.2.1 or later) and run it again.** It writes the list into the role definition, keeping only the modules this host has (a host that is not in a
+cluster has no `FailoverClusters`, and naming a module that is missing would make every session fail), and, at the end, **tests the endpoint from the host**: it connects as the connect account,
+runs every collector, and checks that `Get-VM`, `Get-CimInstance`, `Get-Process` and `Get-ChildItem` are still refused. Any failure is printed with its real error. (It asks for the account's
+password for this; press Enter to skip, or pass `-SkipSelfTest`.)
+
+To repair a host by hand without re-running the installer (new sessions use the role definition as soon as it is saved). This works whatever the file says now, and running it twice is harmless:
+
+```powershell
+$f = Join-Path $env:ProgramFiles 'WindowsPowerShell\Modules\HvDash.Node\RoleCapabilities\HvDashCollector.psrc'
+$t = Get-Content $f -Raw
+$t = $t -replace '(?m)^(\s*ModulesToImport\s*=\s*)@\([^)]*\)', "`$1@('HvDash.Node', 'CimCmdlets', 'Hyper-V', 'Storage', 'NetAdapter')"
+if ($t -notmatch 'VisibleProviders') { $t = $t -replace '(?m)^(\s*ModulesToImport[^\r\n]*)', "`$1`r`n    VisibleProviders = @('FileSystem')" }
+Set-Content $f $t -Encoding Ascii
+# Show what the file says now. (Import-PowerShellDataFile returns a hashtable: read its entries with a dot, not with Select-Object.)
+(Import-PowerShellDataFile $f).ModulesToImport -join ', '       # must list the five modules (HvDash.Node, CimCmdlets, Hyper-V, Storage, NetAdapter)
+(Import-PowerShellDataFile $f).VisibleProviders -join ', '      # must say FileSystem
+# on a cluster node, also add 'FailoverClusters' to the first list
+# ask Windows what the endpoint gives the account (workgroup host); this is what the appliance's connection does
+Get-PSSessionCapability -ConfigurationName HvDashCollector -Username "$env:COMPUTERNAME\hvdash-conn" | Where-Object Name -notin 'Clear-Host','Exit-PSSession','Get-Command','Get-FormatData','Get-Help','Measure-Object','Out-Default','Select-Object','cls','clear','exsn','exit','gcm','measure','select' | Select-Object Name
+```
+That last command should list only the `Get-HvDash...` functions. If it lists `Get-VM` or other commands, the endpoint exposes more than intended: do not use it, and send me the output.
+
+### 8. If one collector fails with "A parameter cannot be found that matches parameter name 'First'"
+
+Example: `Get-HvDashVmInventory ... failed: A parameter cannot be found that matches parameter name 'First'. [NamedParameterNotFound,Select-Object]`. It works at an ordinary prompt
+(`Get-HvDashVmInventory -Json` prints a result) and fails only through the endpoint. The cause: a restricted endpoint replaces eight commands (`Select-Object`, `Measure-Object`,
+`Get-Command`, `Get-Help`, `Get-FormatData`, `Out-Default`, `Clear-Host`, `Exit-PSSession`) with cut-down copies that lack most parameters, and it does so for a **module's own code** too,
+so `Select-Object -First 1` inside the module fails. The node module from version 0.3.2 does not call any of those eight commands. **Fix: download a new `Install-HvDash.ps1` (plugin 1.2.2 or
+later) and run it again.** To see the exact message and the line in the module, run this on the host (use the connect account's password):
+
+```powershell
+$cred = Get-Credential "$env:COMPUTERNAME\hvdash-conn"
+$s = New-PSSession -ComputerName localhost -ConfigurationName HvDashCollector -Credential $cred
+try { Invoke-Command -Session $s -ScriptBlock { Get-HvDashVmInventory -Json } -ErrorAction Stop | Out-Null; "OK through the endpoint" }
+catch { $_.Exception.Message; $_.FullyQualifiedErrorId; $_.ScriptStackTrace }
+Remove-PSSession $s
+```
+The appliance's Collectors page and `poll` now show the same message, the error id and the module line.
+
+### 9. Check the lockdown (optional, from a Windows machine)
 
 ```powershell
 $cred = Get-Credential HV01\hvdash-conn

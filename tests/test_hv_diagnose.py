@@ -368,7 +368,8 @@ def test_an_address_that_is_not_in_the_certificate_is_the_finding_and_trusting_i
     rep = certs.inspect("127.0.0.1", serve(wrong).port, wrong.pem)                                  # even with it saved
     assert rep["trusted_now"] is False and rep["covers_host"] is False and rep["can_trust"] is False
     msg = " ".join(rep["findings"])
-    assert "127.0.0.1 is not one of the names or addresses in the certificate (it has: hvhost, 10.9.9.9)" in msg and "-IPAddress" in msg and "trusting it cannot help" in msg
+    assert "127.0.0.1 is not one of the names or addresses in the certificate (it has: hvhost, 10.9.9.9)" in msg and "Install-HvDash.ps1" in msg and "trusting it cannot help" in msg
+    assert "replaces a certificate it made earlier" in msg
     assert "IP address mismatch" in rep["verify_error"]
 
 
@@ -495,9 +496,41 @@ def test_the_installer_prints_a_fingerprint_in_the_appliances_format():
     import os
     import re
     src = open(os.path.join(os.path.dirname(certs.__file__), "nodekit", "Install-HvDashNode.ps1")).read()
-    assert "[System.BitConverter]::ToString([System.Security.Cryptography.SHA256]::Create().ComputeHash($cert.RawData)).Replace('-', ':')" in src
+    assert "[System.BitConverter]::ToString([System.Security.Cryptography.SHA256]::Create().ComputeHash($Cert.RawData)).Replace('-', ':')" in src
     assert 'Write-Host "SHA-256 fingerprint: $fingerprint"' in src and 'press "Check certificate"' in src
     import hashlib
     der = b"\x30\x82" + b"x" * 100
     ps_style = "-".join(f"{b:02X}" for b in hashlib.sha256(der).digest()).replace("-", ":")        # what BitConverter.ToString + Replace produce
     assert ps_style == certs.fingerprint(der) and re.fullmatch(r"([0-9A-F]{2}:){31}[0-9A-F]{2}", ps_style)
+
+
+# ================================================================== the failure history keeps the node's module and line, and `poll` prints it
+def test_the_stack_trace_reaches_the_failure_history_and_the_poll_output(hv_ctx, hv_conn, monkeypatch, tmp_path, capsys):
+    from uapp.plugins.hyperv_dashboard import cli, collector as col, transport as tp
+    detail = "InvalidArgument: (:) [ForEach-Object], ParameterBindingException / at <ScriptBlock>, C:\\Program Files\\WindowsPowerShell\\Modules\\HvDash.Node\\HvDash.Node.psm1: line 311"
+    msg = "Get-HvDashVmInventory on SA01 failed: A parameter cannot be found that matches parameter name 'First'. [NamedParameterNotFound,Select-Object]"
+    hvhelp.world(monkeypatch, tmp_path)
+    cfg = hvhelp.configure(hv_ctx, nodes=["SA01"])
+    inner = tp.FixtureTransport(str(tmp_path / "fixtures"))
+
+    class Failing:
+        def invoke(self, node, collector, args=None):
+            if collector == "vm_inventory":
+                raise tp.TransportError("collector", msg, detail)
+            return inner.invoke(node, collector, args)
+
+        def close(self):
+            pass
+    rt = col.Runtime(hv_ctx, hv_conn, cfg, lambda c, g: Failing(), clock=hvhelp.Clock())
+    try:
+        rt.poll_once(only={"host_state", "vm_inventory"})
+    finally:
+        rt.shutdown()
+    row = hv_conn.execute("SELECT error FROM collector_run WHERE collector='vm_inventory' AND success=0").fetchone()
+    assert row["error"].startswith("collector: " + msg) and "HvDash.Node.psm1: line 311" in row["error"]
+    assert one(hv_conn, "SELECT last_error FROM collector_stat WHERE collector='vm_inventory'")["last_error"] == msg           # the headline stays short and readable
+    assert queries.node_reason(node(hv_conn, "SA01")) == "vm_inventory: " + msg
+    monkeypatch.setattr(cli.transport, "make_transport", lambda ctx, cfg: Failing())
+    cli.poll(hv_ctx, ["--only", "vm_inventory"])
+    out = capsys.readouterr().out
+    assert "FAILED  SA01" in out and "NamedParameterNotFound,Select-Object" in out and "detail: InvalidArgument" in out and "line 311" in out

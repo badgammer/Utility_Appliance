@@ -366,3 +366,138 @@ def test_a_role_capability_error_through_a_real_call_marks_the_node_unreachable_
 def test_other_endpoint_errors_still_classify_as_before():
     assert tp.classify(type("WSManFaultError", (Exception,), {})("Cannot find the HvDashCollector session configuration"), "n", Conn()).message.startswith("n has no 'HvDashCollector' endpoint")
     assert tp.classify(type("WSManFaultError", (Exception,), {})("Access is denied."), "n", Conn()).kind == "access"
+
+
+# ------------------------------------------------------------------ a command the endpoint cannot find inside a collector (first real run)
+REAL_ERRORS = {
+    "host_state": ("ObjectNotFound: (Get-CimInstance:String) [Get-HvDashHostState], CommandNotFoundException", "CimCmdlets"),
+    "vm_state": ("ObjectNotFound: (Get-VM:String) [Get-HvDashVmState], CommandNotFoundException", "Hyper-V"),
+    "storage_health": ("ObjectNotFound: (Get-StoragePool:String) [Get-HvDashStorageHealth], CommandNotFoundException", "Storage"),
+    "host_info": ("ObjectNotFound: (Get-CimInstance:String) [Get-HvDashHostInfo], CommandNotFoundException", "CimCmdlets"),
+    "host_volumes": ("ObjectNotFound: (Get-CimInstance:String) [Get-HvDashLocalVolumes], CommandNotFoundException", "CimCmdlets"),
+    "vm_inventory": ("ObjectNotFound: (Get-VM:String) [Get-HvDashVmInventory], CommandNotFoundException", "Hyper-V"),
+}
+
+
+@pytest.mark.parametrize("collector", sorted(REAL_ERRORS))
+def test_the_errors_the_first_real_run_reported_now_say_which_module_is_not_loaded_and_what_to_do(collector):
+    error, module = REAL_ERRORS[collector]
+    t, _l, _c = make([("errors", [error])])
+    with pytest.raises(TransportError) as e:
+        t.invoke("172.18.0.19", collector)
+    assert e.value.kind == "collector" and not e.value.connectivity
+    msg = e.value.message
+    assert error in msg and f"(module {module})" in msg and "did not load that module" in msg and "ModulesToImport" in msg
+    assert "Download a new Install-HvDash.ps1" in msg and "plugin 1.2.1" in msg
+    assert "C:\\Program Files\\WindowsPowerShell\\Modules\\HvDash.Node\\RoleCapabilities\\HvDashCollector.psrc" in msg
+
+
+def test_a_missing_command_the_table_does_not_know_still_points_at_the_role_definition_and_other_errors_are_untouched():
+    assert "ModulesToImport" in tp.missing_command_hint("ObjectNotFound: (Get-Frobnicate:String) [Get-HvDashX], CommandNotFoundException")
+    assert "older than this plugin" in tp.missing_command_hint("ObjectNotFound: (Get-HvDashHostInfo:String) [], CommandNotFoundException")
+    assert "older than this plugin" in tp.missing_command_hint("The term 'Get-HvDashLocalVolumes' is not recognized as the name of a cmdlet")
+    for other in ("Access is denied", "Cannot validate argument on parameter 'Description'", "", None, "ObjectNotFound: (C:\\x:String) [], ItemNotFoundException"):
+        assert tp.missing_command_hint(other) == ""
+
+
+def test_the_table_of_where_commands_come_from_matches_the_module_source():
+    import os
+    psm1 = open(os.path.join(os.path.dirname(tp.__file__), "nodekit", "HvDash.Node", "HvDash.Node.psm1")).read()
+    for cmd in tp.MODULE_OF:
+        assert cmd in psm1 or cmd in ("Get-VMNetworkAdapter",), cmd
+    assert set(tp.MODULE_OF.values()) == {"CimCmdlets", "Hyper-V", "Storage", "NetAdapter", "FailoverClusters"}
+
+
+# ------------------------------------------------------------------ the real message, not only the category line (first real run: Select-Object -First)
+class Exc:
+    """An exception as pypsrp might hand it over."""
+    def __init__(self, message=None, shape="attr"):
+        if shape == "attr":
+            self.message = message
+        else:                                                      # a generic complex object: the message sits in a property dictionary
+            self.adapted_properties, self.extended_properties, self.to_string = {"Message": message}, {}, "System.Management.Automation.ParameterBindingException"
+
+
+class Rec:
+    """An error record the way pypsrp's ErrorRecordMessage carries one: the CATEGORY text in `message`, the exception separately."""
+    def __init__(self, exception, error_id="NamedParameterNotFound,Select-Object", category="InvalidArgument: (:) [ForEach-Object], ParameterBindingException",
+                 stack="at <ScriptBlock>, C:\\Program Files\\WindowsPowerShell\\Modules\\HvDash.Node\\HvDash.Node.psm1: line 311\nat Get-HvDashVmInventory, ...: line 278"):
+        self.exception, self.fq_error, self.message, self.script_stacktrace = exception, error_id, category, stack
+
+
+FIRST = "A parameter cannot be found that matches parameter name 'First'."
+
+
+@pytest.mark.parametrize("exception", [FIRST, Exc(FIRST, "attr"), Exc(FIRST, "dict")], ids=["string", "attribute", "property-dictionary"])
+def test_the_exceptions_own_message_leads_and_the_error_id_follows_whatever_form_it_arrives_in(exception):
+    text, detail = tp.error_parts(Rec(exception))
+    assert text == FIRST + " [NamedParameterNotFound,Select-Object]"
+    assert "InvalidArgument: (:) [ForEach-Object], ParameterBindingException" in detail and "HvDash.Node.psm1: line 311" in detail and "line 278" in detail
+
+
+def test_when_the_exception_text_cannot_be_read_the_error_id_still_names_the_command():
+    text, detail = tp.error_parts(Rec(None))
+    assert text == "InvalidArgument: (:) [ForEach-Object], ParameterBindingException [NamedParameterNotFound,Select-Object]"
+    assert "line 311" in detail
+    assert "'Select-Object'" in tp.restricted_command_hint(text)                                  # the id alone is enough to explain it
+
+
+def test_plain_strings_and_odd_records_are_still_handled():
+    assert tp.error_parts("The cluster service is not running") == ("The cluster service is not running", "")
+    assert tp.error_parts("x" * 900)[0] == "x" * 400
+    bare = type("R", (), {})()
+    assert tp.error_parts(bare)[0]                                                                # never raises, never empty
+    assert tp.error_parts(Rec(Exc("   ", "attr"), error_id="", category="Something: (:) [], Odd"))[0] == "Something: (:) [], Odd"
+    assert tp.error_parts(Rec(Exc("m"), error_id="m"))[0] == "m"                                  # an id already in the message is not repeated
+
+
+def test_the_hint_names_the_restricted_command_and_the_parameter_and_what_to_do():
+    hint = tp.restricted_command_hint(FIRST + " [NamedParameterNotFound,Select-Object]")
+    assert "'Select-Object' (it was given -First)" in hint and "cut-down copy" in hint and "node module's own code too" in hint
+    assert "node module 0.3.2" in hint and "download a new Install-HvDash.ps1" in hint and "ordinary prompt" in hint
+    assert "'Measure-Object'" in tp.restricted_command_hint("A parameter cannot be found that matches parameter name 'Average'. [NamedParameterNotFound,Measure-Object]")
+    assert "'Get-Command' (it was given -All)" in tp.restricted_command_hint("A parameter cannot be found that matches parameter name 'All'. [NamedParameterNotFound,Get-Command]")
+    no_cmd = tp.restricted_command_hint("A parameter cannot be found that matches parameter name 'Foo'.")
+    assert "one of the commands a restricted session replaces" in no_cmd and "-Foo" in no_cmd
+
+
+@pytest.mark.parametrize("other", ["Access is denied", "Cannot bind argument to parameter 'Path' because it is null.", "The cluster service is not running", "", None])
+def test_the_hint_stays_silent_for_errors_that_are_not_about_a_restricted_command(other):
+    assert tp.restricted_command_hint(other) == ""
+
+
+def test_a_parameter_problem_in_an_ordinary_command_is_not_blamed_on_the_restricted_session():
+    h = tp.restricted_command_hint("A parameter cannot be found that matches parameter name 'Foo'. [NamedParameterNotFound,Get-VM]")
+    assert "'Get-VM'" not in h and "one of the commands a restricted session replaces" in h
+
+
+def test_through_a_real_call_the_failure_names_the_command_the_parameter_the_module_line_and_the_fix():
+    t, _l, _c = make([("errors", [Rec(Exc(FIRST, "dict"))])])
+    with pytest.raises(TransportError) as e:
+        t.invoke("172.18.0.19", "vm_inventory")
+    assert e.value.kind == "collector" and not e.value.connectivity
+    m = e.value.message
+    assert m.startswith("Get-HvDashVmInventory on 172.18.0.19 failed: " + FIRST) and "[NamedParameterNotFound,Select-Object]" in m
+    assert "'Select-Object' (it was given -First)" in m and "download a new Install-HvDash.ps1" in m
+    assert "HvDash.Node.psm1: line 311" in e.value.detail and "ForEach-Object" in e.value.detail and FIRST in e.value.detail
+    assert "InvalidArgument: (:) [ForEach-Object], ParameterBindingException" not in m            # the category line is no longer the headline
+
+
+def test_a_missing_module_error_in_a_record_keeps_both_hints_apart():
+    rec = Rec(Exc("The term 'Get-VM' is not recognized as the name of a cmdlet, function, script file, or operable program."), "CommandNotFoundException", "ObjectNotFound: (Get-VM:String) [], CommandNotFoundException")
+    t, _l, _c = make([("errors", [rec])])
+    with pytest.raises(TransportError) as e:
+        t.invoke("H", "vm_state")
+    assert "older than this plugin" in e.value.message                                              # the text says "not recognized": handled as before
+    t, _l, _c = make([("errors", [Rec(Exc("ignored"), "NamedParameterNotFound,Select-Object")])])
+    with pytest.raises(TransportError) as e:
+        t.invoke("H", "vm_state")
+    assert "restricted endpoint replaces 'Select-Object'" in e.value.message and "(module" not in e.value.message
+
+
+def test_several_errors_are_all_kept_in_the_detail_and_the_first_is_the_headline():
+    t, _l, _c = make([("errors", [Rec(Exc("first problem"), "A,B", "Cat1: x"), Rec(Exc("second problem"), "C,D", "Cat2: y")])])
+    with pytest.raises(TransportError) as e:
+        t.invoke("H", "host_state")
+    assert "first problem" in e.value.message and "second problem" not in e.value.message
+    assert "first problem" in e.value.detail and "second problem" in e.value.detail and len(e.value.detail) <= 900

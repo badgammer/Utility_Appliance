@@ -280,9 +280,10 @@ def inspect(host: str, port: int, saved_pem: str, now: float = None, fetch_fn=fe
         have = ", ".join(info.get("dns", []) + info.get("ips", [])) or "no names at all"
         f.append(f"{host} is not one of the names or addresses in the certificate (it has: {have}). A certificate is only accepted for the names and addresses inside it, "
                  "so trusting it cannot help. Either list the host on the Nodes page by a name that IS in the list, or create the certificate again with the address "
-                 "you use (the installer's -IPAddress and -DnsName), and paste the new one.")
+                 "you use: download a new Install-HvDash.ps1 from the Nodes page (it is filled in from the host you listed) and run it again on the host. It replaces "
+                 "a certificate it made earlier when the names no longer match. Then trust the new one here.")
     if expired:
-        f.append(f"The certificate expired on {_when(info['not_after'])}. Create a new one (run the installer again after removing the old HTTPS listener).")
+        f.append(f"The certificate expired on {_when(info['not_after'])}. Create a new one: download a new Install-HvDash.ps1 from the Nodes page and run it again on the host (it replaces an expired certificate it made).")
     if early:
         f.append(f"The certificate is not valid until {_when(info['not_before'])}. Check the clock on the host and on this appliance.")
     if not ok and saved_fps and not rep["saved_matches"]:

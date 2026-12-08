@@ -98,6 +98,14 @@ unpacks it to a temporary folder, and runs `Install-HvDashNode.ps1` with the set
   and, for a workgroup host, `-Elevate` and `-EnablePSRemoting`. If Windows refuses it because it came from the Internet, `Unblock-File` it or start it with `powershell -ExecutionPolicy Bypass -File`.
 - **It always matches the appliance.** The kit is generated from the files shipped in this plugin, so the script, the collectors and the plugin are the same version. After you update the
   appliance, download a new script. The header of the file names the plugin and module versions and the kit's SHA-256.
+- **It tests the finished endpoint from the host.** On a workgroup host it asks for the connect account's password (unless it just created the account; Enter skips, `-SkipSelfTest` disables it),
+  connects to its own endpoint as that account, runs every collector, and checks that `Get-VM`, `Get-CimInstance`, `Get-Process` and `Get-ChildItem` are refused. It prints each collector's
+  real error. It never stops the installation, and the same problems are shown on the appliance.
+- **It loads the modules the collectors need.** The role definition lists `CimCmdlets`, `Hyper-V`, `Storage` and `NetAdapter` (and `FailoverClusters` when the host has it) so the collectors' own
+  commands exist in the session; a module the host lacks is left out rather than named, because naming a missing module makes every session fail. Loading a module does not make its commands available to the
+  person connecting (only the `Get-HvDash` functions are), which the self-test checks.
+- **It replaces its own stale HTTPS certificate.** On a second run, a listener whose certificate it made is kept if still good for the names asked for, and replaced if the certificate was deleted, is expiring or
+  was made for other names. A certificate it did not make is left alone unless `-ReplaceHttpsListener` is given. `-WhatIf` says what would be replaced and why.
 - **It checks the host as well as itself.** Before it registers anything it proves Windows can find the endpoint's role definition (the module is installed directly under `HvDash.Node`,
   not in a version folder, which Windows does not search); on a workgroup host it afterwards asks Windows what the endpoint gives the connect account, and if Windows cannot find the role definition by name
   it registers the endpoint again naming the file's full path. A warning at the end of the run means one of those did not work.
@@ -265,6 +273,13 @@ contains no command that changes anything).
   every collector (so one string comes back), a new `Get-HvDashHostInfo`, and the matching manifest, role and probe changes. The
   *original* functions of the earlier HvDash prototype had also not been run on a real node. Expect to fix
   small things on first contact.
+- **That a module named in the role definition keeps its commands hidden from the person connecting, and that the file system provider named in `VisibleProviders` is enough for the folder scan.**
+  JEA is documented to work this way and the installer's self-test checks both on every install (it tries `Get-VM`, `Get-CimInstance`, `Get-Process` and `Get-ChildItem`, and scans a harmless
+  folder), but neither has been seen to pass on a real host yet.
+- **A class of failure no test here can show:** inside a restricted endpoint eight commands (`Select-Object`, `Measure-Object`, `Get-Command`, `Get-Help`, `Get-FormatData`, `Out-Default`,
+  `Clear-Host`, `Exit-PSSession`) are replaced by cut-down copies, for the module's own code too. The module calls none of them, and a test fails if one is added, but a different restriction
+  could exist that I do not know about. Two such failures were found on the first real host (a missing module, then `Select-Object -First`); the installer's self-test and the appliance's pages are
+  there to show the next one at once.
 - The real `pypsrp` session against a real JEA endpoint: NTLM from a Linux appliance to a gMSA-backed endpoint, the
   `configuration_name` behaviour, and that the output arrives as a single string. The code uses the documented `pypsrp` interface
   and the stand-in has the same shape, but only a real connection proves it.
@@ -303,13 +318,15 @@ with a real TLS server on Python 3.12). **Not tested, because it needs a Windows
 | "certificate ... is not trusted" | Paste the issuing CA's certificate on the Nodes page, or (lab only) untick the certificate check. |
 | "Could not reach ... on port 5986" | No HTTPS WinRM listener on the host, or a firewall in the way. Try untick HTTPS and port 5985. |
 | "answering, but no data is arriving" | The node replies but its collectors fail. The reason is under the node on the Overview ("Nodes that need attention") and on the Collectors page. Typical: a function errors under the endpoint's restricted account (try `-Elevate`), or the node module is older than the appliance (re-run the installer). On the host, `Import-Module HvDash.Node -Force; Get-HvDashHostState -Json` shows whether the module itself works. |
+| "answering, but no data is arriving" with `CommandNotFoundException` for `Get-CimInstance`, `Get-VM`, `Get-StoragePool`... | The endpoint's role definition does not load the module the collector uses (a restricted session loads only a few basic ones). A node installed before plugin 1.2.1 does not. The appliance's message names the module. Download a new `Install-HvDash.ps1` and run it again (SETUP.md, section 7): it lists the modules the host has and tests the endpoint from the host. |
+| One collector fails with "A parameter cannot be found that matches parameter name 'First'" (`NamedParameterNotFound,Select-Object`) | A restricted endpoint replaces `Select-Object` (and seven other commands) with cut-down copies even for the node module's own code; it works at an ordinary prompt. Node module 0.3.2 avoids them all. Download a new `Install-HvDash.ps1` and run it again (SETUP.md, section 8). |
 | "accepted the sign-in ... but the endpoint cannot find its role definition (HvDashCollector.psrc)" | Windows does not search module **version folders** for a JEA role definition (PowerShell issue #4105), and installers before plugin 1.1.1 installed the module in one. Download a new `Install-HvDash.ps1` and run it again; it replaces the old copy and checks the role definition is findable. A by-hand repair is in the node kit's SETUP.md, section 6. |
 | "The term 'Get-HvDashHostInfo' is not recognized" | The node's module is older than the appliance's. Re-run the installer from the current kit. |
 | "answer says it came from ..." | The node list holds an alias. List the host by its own name. |
 | Storage is empty and Collectors shows `storage_health` failing "the run-as account probably lacks the rights" | See "Rights for the run-as account". |
 | A VM is missing | Its host is not in the node list. |
 | Workgroup host: "rejected the sign-in" | Try the other form of the account name (`hvdash-conn` or `HOSTNAME\hvdash-conn`); check the password; check the installer's "Who may open the endpoint" line names the local group. |
-| Workgroup host: "certificate ... is not trusted" or a name mismatch | Press **Check certificate** on the Nodes page: it says whether the address you list the host by is in the certificate, whether the saved certificate is the one the host presents, and the dates. Then either **Trust this certificate**, or, if the address is not in it, re-run the installer with `-ConfigureHttps -DnsName <name> -IPAddress <address>` (an existing listener is left alone: remove it first) and trust the new one. |
+| Workgroup host: "certificate ... is not trusted" or a name mismatch | Press **Check certificate** on the Nodes page: it says whether the address you list the host by is in the certificate, whether the saved certificate is the one the host presents, and the dates. Then either **Trust this certificate**, or, if the address is not in it, download a new `Install-HvDash.ps1` (the Nodes page fills the form in from the host you listed) and run it again: it replaces the certificate it made earlier (no need to delete anything), and then trust the new one. |
 | A single host shows no Findings | The Nodes page says which folders are searched: if it says "nothing yet", the first VM inventory has not arrived; if your VMs are somewhere the guess misses, add the folder there. |
 | "Findings are withheld" | Some node of the cluster is not listed or has not delivered its first VM inventory yet (about a minute). |
 | Numbers look stale | Collectors page: a collector failing, or one slower than its interval. |

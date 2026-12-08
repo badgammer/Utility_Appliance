@@ -106,12 +106,12 @@
     <p class="helptext">No domain needed: it creates a local account, and (below) an HTTPS listener with a certificate for you to paste into "CA certificate to trust" above.</p>
     <div class="checkbox-row"><input type="checkbox" id="i-https" name="https" value="1" checked><label for="i-https">Set up HTTPS with a self-signed certificate (recommended)</label></div>
     <label for="i-dns">Host name(s) this appliance will use</label>
-    <input type="text" id="i-dns" name="dns" placeholder="HV01 (blank: the computer's own name)">
+    <input type="text" id="i-dns" name="dns" value="{{ listed_host.dns }}" placeholder="HV01 (blank: the computer's own name)">
     <label for="i-ip">IP address this appliance will use (if it connects by address)</label>
-    <input type="text" id="i-ip" name="ip" placeholder="10.0.0.5">
+    <input type="text" id="i-ip" name="ip" value="{{ listed_host.ip }}" placeholder="10.0.0.5">
     <label for="i-allow">Only accept connections from</label>
     <input type="text" id="i-allow" name="allow_from" value="{{ appliance_ip }}" placeholder="this appliance's address, for example 10.0.0.9">
-    <p class="helptext">The host's firewall rule for port 5986 will accept only this address or network. Blank accepts any address. The names and addresses go into the certificate, and only the ones in it will be accepted: they must match how this appliance connects. These three boxes are used only when HTTPS is ticked.</p>
+    <p class="helptext">The host's firewall rule for port 5986 will accept only this address or network. Blank accepts any address. The names and addresses go into the certificate, and only the ones in it will be accepted: they must match how this appliance connects{% if listed_host.ip or listed_host.dns %} (filled in from the host you listed: <span class="mono">{{ listed_host.ip or listed_host.dns }}</span>){% endif %}. Running a newer script again replaces a certificate this installer made earlier when its names no longer match. These three boxes are used only when HTTPS is ticked.</p>
     <label for="i-user">Account name on the host</label>
     <input type="text" id="i-user" name="connect_user" placeholder="hvdash-conn">
     <div class="form-actions"><button class="btn" type="submit">Download Install-HvDash.ps1</button></div>

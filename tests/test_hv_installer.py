@@ -195,7 +195,7 @@ def test_what_each_setting_becomes():
 
 def test_the_header_says_what_the_script_will_do_in_plain_english():
     t = text_of(make(LOCAL))
-    assert "A single host in a workgroup" in t and "self-signed certificate for: hv01, 10.0.0.5" in t and "only accepts 10.0.0.9" in t and "plugin 1.1.0, node module 0.3.0" in t
+    assert "A single host in a workgroup" in t and "self-signed certificate for: hv01, 10.0.0.5" in t and "only accepts 10.0.0.9" in t and "plugin 1.1.0, node module 0.3.2" in t
     assert "accepts any address" in text_of(make({"mode": "local", "https": "1"}))
     assert "A host in a domain" in text_of(make(DOMAIN)) and "CORP\\svc-hvdash-run$" in text_of(make(DOMAIN))
     assert "-WhatIf" in t and "Unblock-File" in t and "Nothing secret is in this file" in t
@@ -320,4 +320,14 @@ def test_no_secret_or_machine_specific_value_is_ever_in_the_script():
 
 
 def test_the_module_version_is_read_from_the_kit_not_hardcoded():
-    assert I.module_version() == "0.3.0" and "node module 0.3.0" in text_of(make(LOCAL))
+    assert I.module_version() == "0.3.2" and "node module 0.3.2" in text_of(make(LOCAL))
+
+
+def test_the_new_switches_are_passed_on_to_the_real_installer_in_workgroup_mode_only():
+    local, domain = text_of(make(LOCAL)), text_of(make(DOMAIN))
+    for sw in ("ReplaceHttpsListener", "SkipSelfTest"):
+        assert f"[switch]${sw}" in local and f"if (${sw}) {{ $install['{sw}'] = $true }}" in local
+        assert sw not in domain                                                              # a domain host has neither a self-signed listener nor a local account to test
+    assert "loads the modules the collectors need" in local and "tests the finished endpoint from this host" in local
+    params, _m = installer_parameters()
+    assert params["ReplaceHttpsListener"] == "Local" and params["SkipSelfTest"] == "Local"

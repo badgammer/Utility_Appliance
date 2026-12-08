@@ -107,6 +107,8 @@ def poll(ctx, argv: list) -> int:
         else:
             failed += 1
             print(f"  FAILED  {t.node:<20} {what:<28} {fmt.ms(res.ms):>8}  [{res.error.kind}] {res.error.message}")
+            if res.error.detail:
+                print(f"          detail: {res.error.detail[:300]}")
     try:
         print(f"Polling {len(cfg['nodes'])} node(s) once...")
         results = rt.poll_once(only=only, progress=show)
