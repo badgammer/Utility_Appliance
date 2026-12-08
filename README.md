@@ -34,6 +34,7 @@ Phase 5 does not depend on phase 4.
 | `docs/PLUGINS.md` | Writing a plugin: manifest, lifecycle hooks, `ctx`, background jobs, databases, routine jobs |
 | `docs/PING-MONITOR.md` | The device monitor: how it decides, parents, the ICMP permission, operating it, limits |
 | `docs/SMTP-RELAY.md` | The mail relay: setup, the safety rules, how mail is delivered and retried, limits, operating it |
+| `docs/SYSTEM-NETWORK.md` | The System page: changing the host name and IP address, the confirm-or-revert safety net, recovery from the console, what is and is not tested |
 | `docs/HYPERV-DASHBOARD.md` | The Hyper-V dashboard: how it works, setting it up, alerts, the run-as rights question, what is and is not tested |
 | `docs/NOTIFICATIONS.md` | The email sender (SMTP and Microsoft 365), rate limiting, every alert each plugin can raise |
 | `docs/MIGRATING-FROM-PA-LE-APP.md` | Moving an existing standalone PA-LE-APP appliance over |
@@ -41,12 +42,15 @@ Phase 5 does not depend on phase 4.
 ## What this repository does and does not give you yet
 
 Phase 0 proves the plugin contract on code that already worked in production. Everything that was
-testable without a real appliance is covered by the test suite (`pytest`, 1581 tests; one ICMP test is
+testable without a real appliance is covered by the test suite (`pytest`, 2029 tests; one ICMP test is
 skipped on a host that forbids unprivileged ICMP). Things that
 **have not been run** and need a first pass on a real host:
 
 - `install.sh` on Rocky Linux 10 (syntax-checked only), including the kickstart and the ISO builder
   (`build-iso.sh` has not been run against a real Rocky 10 ISO)
+- **The System page's host name and IP address change** against a real NetworkManager (`nmcli`, `arping`, `hostnamectl`) and under real systemd: it is
+  tested against a model built from `nmcli`'s documentation, including every failure and the automatic undo. Try it first on a lab appliance from the VM
+  console (`docs/SYSTEM-NETWORK.md`)
 - `uappctl plugin enable` doing real `dnf`, `pip`, `systemctl` and `firewall-cmd` calls (the test suite
   records those commands instead of executing them; `uappctl --dry-run plugin enable pa-acme` shows exactly what would run)
 - `uapp-worker.service` under real systemd: starting it, `KillMode=mixed` draining a running job on `systemctl restart`,
@@ -185,6 +189,8 @@ names are public) and the Windows Server versions in use.
 | Mail relay: the daemon is "not running", journal says "Permission denied" on port 25 | The unit lacks the capability to listen below port 1024: `sudo uappctl plugin upgrade smtp-relay` rewrites it. If it says another program is listening, a mail server (postfix) already owns port 25. |
 | Sweeps are not on the Jobs page | They are routine jobs: hidden while they succeed (tick **Show routine jobs**), and shown when one fails. `sudo uappctl run ping-monitor status` shows when the last sweep ran. |
 | Hyper-V dashboard is empty, or says the collector is not running | `sudo uappctl run hyperv-dashboard status`, then `... poll`: it prints the failing call and why (sign-in rejected, no endpoint, certificate not trusted, the module is older than the plugin, the run-as account lacks a right). See the table at the end of `docs/HYPERV-DASHBOARD.md`. |
+| System page: changing the host name or IP address says "Could not start the ... change" with `a password is required` | The host has the old sudoers file, which lacks the one line for `uapp-network-action.service`. Re-run `sudo bash ./install.sh` from the current copy (it also installs the two network units and enables the recovery unit). |
+| I changed the IP address and cannot reach the appliance | Do nothing for 3 minutes: it puts the old settings back by itself. From the VM console: `sudo uappctl network status` (what is pending) and `sudo uappctl network revert` (undo now). See `docs/SYSTEM-NETWORK.md`. |
 | Banner says "The job worker is not running" or jobs sit in `queued` | `sudo uappctl jobs status` (exit 1 if the worker is down), then `sudo systemctl status uapp-worker` and `sudo journalctl -u uapp-worker -n 40`. Start it with `sudo systemctl start uapp-worker`. If the banner says the worker is **paused**, the reason is shown (typically an unreadable `/etc/uapp/plugins.yaml`; fix ownership with `sudo chown -R uapp:uapp /etc/uapp`). Installed before the queue existed? Run `sudo bash ./install.sh` from the current source: it starts the worker and rewrites the plugins' timers (`sudo uappctl plugin refresh-units`). |
 | Scheduled renewal "does nothing" in `systemctl status uapp-plugin-pa-acme-renew` | Timers now only queue a job and exit, so the unit shows a one-line "Queued job #N". The run itself is on the **Jobs** page (or `sudo uappctl jobs list`). |
 | Browser says "refused to connect" after disabling or uninstalling a plugin | Fixed in this version. `plugin disable`/`upgrade`/`uninstall` run as root and left `/etc/uapp/plugins.yaml` root-owned (mode 0600), so the web service (user `uapp`) could not read it and crashed on start. Recover: `sudo chown -R uapp:uapp /etc/uapp /var/lib/uapp /var/log/uapp && sudo systemctl reset-failed uapp-web; sudo systemctl restart uapp-web`. Confirm the cause first with `sudo journalctl -u uapp-web -n 30 --no-pager` (look for `PermissionError ... plugins.yaml`) and `ls -l /etc/uapp`. Now files written by root take their directory's owner, and an unreadable `plugins.yaml` shows a banner in the UI instead of taking it down. |

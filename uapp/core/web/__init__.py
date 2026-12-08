@@ -12,7 +12,7 @@ import secrets
 
 from flask import Flask, request, url_for
 
-from uapp.core import jobs, paths, plugin_manager
+from uapp.core import jobs, network_action, paths, plugin_manager
 from uapp.core.web import security
 
 log = logging.getLogger("uapp.web")
@@ -102,6 +102,9 @@ def create_app() -> Flask:
             "current_user": security.current_user(),
             "plugin_nav": nav,
             "system_updates_enabled": True,
+            # A network change that is waiting for confirmation is shown on EVERY page: whoever signs in at the new address lands on the
+            # dashboard, not on the System page, and must be able to confirm from wherever they are.
+            "net_pending": network_action.banner_status() if security.current_user() else {},
         }
 
     @app.template_filter("datetime")

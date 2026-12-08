@@ -28,6 +28,11 @@ uapp ALL=(root) NOPASSWD: /usr/bin/systemctl start uapp-reboot.service
 # plugin_action.START_ARGV (a test compares them).
 uapp ALL=(root) NOPASSWD: /usr/bin/systemctl start --no-block uapp-plugin-action.service
 
+# System page: change the host name or the IPv4 address. Same shape as the Plugins line above: the unit takes NO arguments and reads
+# /run/uapp/network-request.json, re-validating every field itself (uapp/core/network_action.py). This line must stay in step with
+# network_action.START_ARGV (a test compares them).
+uapp ALL=(root) NOPASSWD: /usr/bin/systemctl start --no-block uapp-network-action.service
+
 # Step-up password check (System Updates and Plugins pages). The web process cannot verify another Linux
 # user's password itself (pam_unix only lets a non-root process check its own), so it asks this root
 # script, passing the credentials on stdin. The trailing "" means NO arguments are allowed.

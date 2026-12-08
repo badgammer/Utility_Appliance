@@ -137,8 +137,8 @@ elif ! /usr/sbin/uappctl plugin list >/dev/null 2>&1; then
   echo "WARNING: 'uappctl plugin list' failed. Run it by hand to see the error." >&2
 fi
 
-log "Enabling the web UI, the job worker and the web-certificate restart watcher..."
-systemctl enable uapp-web.service uapp-worker.service uapp-web-restart.path
+log "Enabling the web UI, the job worker, the web-certificate restart watcher and the network-change recovery unit..."
+systemctl enable uapp-web.service uapp-worker.service uapp-web-restart.path uapp-network-recover.service
 if [ "$SYSTEMD_UP" -eq 1 ]; then
   # The worker first: it must be up before timers start queueing work. A restart waits (up to its stop
   # timeout) for a running job to finish, so re-running this installer does not cut a renewal short.

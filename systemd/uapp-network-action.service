@@ -1,0 +1,30 @@
+[Unit]
+Description=Utility Appliance - Change the host name or IPv4 address (requested from the web UI)
+After=NetworkManager.service
+Wants=NetworkManager.service
+
+[Service]
+Type=oneshot
+User=root
+Environment=PYTHONPATH=/opt/uapp
+Environment=UAPP_HOME=/opt/uapp
+# The code directory is root-owned and must stay clean; also keeps root from writing .pyc files next to it.
+Environment=PYTHONDONTWRITEBYTECODE=1
+# nmcli and arping print translated text otherwise, and the output is parsed.
+Environment=LC_ALL=C
+ExecStart=/opt/uapp/venv/bin/python -m uapp.core.network_action run
+# If this process is killed or times out while an IP change is waiting for confirmation, put the old settings back.
+# (After a normal run there is nothing recorded, so this does nothing.)
+ExecStopPost=/opt/uapp/venv/bin/python -m uapp.core.network_action settle
+# An IP change waits up to 3 minutes for confirmation, plus the time to apply and to restore. Never longer than this.
+TimeoutStartSec=10min
+# Only this unit's own temporary files are hidden from it; it needs the network, D-Bus and /run/uapp, so no more is restricted.
+PrivateTmp=true
+ProtectHome=true
+
+# What limits this unit is WHO may start it and WHAT it will do:
+#   - only the unprivileged 'uapp' account, via one exact sudoers line (iso-build/sudoers.d/uapp-updates);
+#   - it takes no arguments from the caller. It reads /run/uapp/network-request.json and re-validates every field from scratch
+#     (regular file, owner, size, host name rules, IPv4 rules), and builds argument lists for nmcli and hostnamectl, never a shell line;
+#   - the web UI additionally requires a Linux sudo-user's password (PAM) before it will queue a request;
+#   - an IP change is only kept if it is confirmed from the new address. See uapp/core/network_action.py.

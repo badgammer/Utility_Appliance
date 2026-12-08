@@ -29,6 +29,7 @@
 </header>
 {% endif %}
 <main class="container">
+  {% if net_pending %}{% include "_net_pending.html" %}{% endif %}
   {% if queue_warning %}
     <div class="flash flash-error" data-queue-warning="1">{{ queue_warning }}</div>
   {% endif %}

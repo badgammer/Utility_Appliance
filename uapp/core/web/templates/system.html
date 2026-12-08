@@ -1,8 +1,158 @@
 {% extends "base.html" %}
-{% block title %}System Updates{% endblock %}
+{% block title %}System{% endblock %}
 {% block content %}
-<h1>System Updates</h1>
-<p class="subtitle">Check for and apply OS package updates (dnf) on the underlying appliance host.</p>
+<h1>System</h1>
+<p class="subtitle">The appliance's host name and network address, and OS package updates (dnf) on the underlying host.</p>
+
+{# ------------------------------------------------------------------ host name #}
+<div class="card" id="hostname-card">
+  <h2 style="margin-top:0;">Host name</h2>
+  <p class="helptext">
+    The appliance's name on the network. It is now <span class="mono">{{ net.hostname.current }}</span>{% if net.hostname.static and net.hostname.static != net.hostname.current %}
+    (configured: <span class="mono">{{ net.hostname.static }}</span>){% endif %}.
+    Letters, digits and hyphens, with parts separated by dots, up to 64 characters in all; capitals are turned into lower case.
+    The change takes effect at once and needs no restart. It does <strong>not</strong> update DNS records, monitoring entries, or the web UI's own
+    self-signed certificate (which keeps the name it was made for; a certificate issued through the Let's Encrypt feature is unaffected).
+    The SMTP relay reads the name when it starts, so the headers of the mail it relays show the new name after the relay is next restarted.
+  </p>
+  {% if net_status.kind == 'hostname' and net_status.state in ('ok', 'failed') and net_status.message %}
+    <div class="flash flash-{{ 'success' if net_status.state == 'ok' else 'error' }}">{{ net_status.message }} <span class="muted">{{ net_status.finished_at }}</span></div>
+  {% endif %}
+  {% if net_busy %}
+    <p class="helptext">A network change is in progress. Wait for it to finish.</p>
+  {% else %}
+    <p class="helptext"><strong>Requires step-up authentication:</strong> the username and password of a Linux account in the <span class="mono">{{ sudo_group }}</span> group, used only for this action.</p>
+    <form method="post" action="{{ url_for('system_hostname') }}" id="hostname-form">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <label for="hostname">New host name</label>
+      <input type="text" id="hostname" name="hostname" value="{{ hostname_value }}" required maxlength="64" autocomplete="off" spellcheck="false">
+      <label for="hn_sudo_username">Linux username (must be in the {{ sudo_group }} group)</label>
+      <input type="text" id="hn_sudo_username" name="sudo_username" required autocomplete="off">
+      <label for="hn_sudo_password">Linux password</label>
+      <input type="password" id="hn_sudo_password" name="sudo_password" required autocomplete="off">
+      <div class="form-actions"><button type="submit" class="btn">Change host name</button></div>
+    </form>
+  {% endif %}
+</div>
+
+{# ------------------------------------------------------------------ network #}
+<div class="card" id="network-card">
+  <h2 style="margin-top:0;">Network</h2>
+  {% if not net.available or not net.interfaces %}
+    <div class="flash flash-error">{{ net.problem }}</div>
+  {% else %}
+    <table>
+      <thead><tr><th>Interface</th><th>Addressing</th><th>IPv4 address</th><th>Gateway</th><th>DNS</th><th>MAC</th></tr></thead>
+      <tbody>
+      {% for i in net.interfaces %}
+        <tr>
+          <td class="mono">{{ i.name }}</td>
+          <td>{% if i.profile %}{{ 'automatic (DHCP)' if i.profile.method == 'auto' else 'static' if i.profile.method == 'manual' else i.profile.method }}{% else %}<span class="muted">unknown</span>{% endif %}</td>
+          <td class="mono">{{ i.addresses|join(', ') or '-' }}</td>
+          <td class="mono">{{ i.gateway or '-' }}</td>
+          <td class="mono">{{ i.dns|join(', ') or '-' }}</td>
+          <td class="mono">{{ i.mac or '-' }}</td>
+        </tr>
+        {% if i.profile_problem %}<tr><td></td><td colspan="5" class="helptext">{{ i.name }} cannot be changed here: {{ i.profile_problem }}.</td></tr>{% endif %}
+        {% if i.profile and i.profile.addresses|length > 1 %}<tr><td></td><td colspan="5" class="helptext">{{ i.name }} has {{ i.profile.addresses|length }} IPv4 addresses configured. Saving a static address here replaces all of them with the one you enter.</td></tr>{% endif %}
+      {% endfor %}
+      </tbody>
+    </table>
+    <p class="helptext">Only IPv4 is changed here. IPv6 settings are left as they are.</p>
+
+    {% if net_status.kind == 'network' and net_status.state in ('ok', 'failed', 'reverted') and net_status.message %}
+      <div class="flash flash-{{ 'success' if net_status.state == 'ok' else 'error' }}">{{ net_status.message }} <span class="muted">{{ net_status.finished_at }}</span></div>
+    {% endif %}
+
+    {% set editable = net.interfaces|selectattr('profile')|list %}
+    {% if net_busy %}
+      <p class="helptext">A network change is in progress; see the banner at the top of the page. It can be confirmed or reverted from there.</p>
+    {% elif not editable %}
+      <p class="helptext">None of the interfaces can be edited from this page (see above).</p>
+    {% else %}
+      <p class="helptext">
+        <strong>How a change is made safely.</strong> The new settings are applied, then the appliance waits {{ confirm_minutes }} minutes for you to open it
+        <em>at its new address</em>, sign in, and press <strong>Confirm</strong>. If you do not (a wrong gateway, a subnet you cannot reach, a typo), or if anything
+        fails, the old settings are put back by themselves, even if the appliance restarts in the meantime. A static address that another device already
+        answers for is refused before anything changes.
+      </p>
+      <p class="helptext"><strong>Requires step-up authentication:</strong> the username and password of a Linux account in the <span class="mono">{{ sudo_group }}</span> group, used only for this action.</p>
+      <form method="post" action="{{ url_for('system_network') }}" id="net-form" data-connected-via="{{ connected_via }}" data-minutes="{{ confirm_minutes }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        {% if editable|length > 1 %}
+          <label for="net_interface">Interface</label>
+          <select id="net_interface" name="interface">
+            {% for i in editable %}<option value="{{ i.name }}" data-d='{{ net_defaults[i.name]|tojson }}' data-active="{{ i.addresses|join(',') }}" {{ 'selected' if i.name == net_form.interface }}>{{ i.name }} ({{ i.addresses|join(', ') or 'no address' }})</option>{% endfor %}
+          </select>
+        {% else %}
+          <input type="hidden" id="net_interface" name="interface" value="{{ editable[0].name }}" data-active="{{ editable[0].addresses|join(',') }}">
+        {% endif %}
+        <div class="checkbox-row"><input type="radio" id="net_mode_dhcp" name="mode" value="dhcp" {{ 'checked' if net_form.mode == 'dhcp' }}><label for="net_mode_dhcp">Automatic (DHCP)</label></div>
+        <div class="checkbox-row"><input type="radio" id="net_mode_static" name="mode" value="static" {{ 'checked' if net_form.mode != 'dhcp' }}><label for="net_mode_static">Static address</label></div>
+        <div id="net-static">
+          <label for="net_address">IP address</label>
+          <input type="text" id="net_address" name="address" value="{{ net_form.address }}" placeholder="192.168.1.50" autocomplete="off" spellcheck="false">
+          <label for="net_mask">Subnet mask (255.255.255.0) or prefix length (24)</label>
+          <input type="text" id="net_mask" name="mask" value="{{ net_form.mask }}" placeholder="255.255.255.0" autocomplete="off" spellcheck="false">
+          <label for="net_gateway">Default gateway</label>
+          <input type="text" id="net_gateway" name="gateway" value="{{ net_form.gateway }}" placeholder="192.168.1.1" autocomplete="off" spellcheck="false">
+          <label for="net_dns">DNS servers (comma separated, up to 3)</label>
+          <input type="text" id="net_dns" name="dns" value="{{ net_form.dns }}" placeholder="192.168.1.2, 192.168.1.3" autocomplete="off" spellcheck="false">
+          <label for="net_search">DNS search domains (optional, comma separated)</label>
+          <input type="text" id="net_search" name="search" value="{{ net_form.search }}" placeholder="corp.example.com" autocomplete="off" spellcheck="false">
+          <p class="helptext">Leave the gateway empty only if the appliance needs to reach nothing outside its own subnet: without one there are no OS updates, certificate renewals or Microsoft 365 mail.</p>
+        </div>
+        <label for="net_sudo_username">Linux username (must be in the {{ sudo_group }} group)</label>
+        <input type="text" id="net_sudo_username" name="sudo_username" required autocomplete="off">
+        <label for="net_sudo_password">Linux password</label>
+        <input type="password" id="net_sudo_password" name="sudo_password" required autocomplete="off">
+        <div class="form-actions"><button type="submit" class="btn btn-danger">Apply network change</button></div>
+      </form>
+      <script>
+      (function () {
+        var form = document.getElementById('net-form');
+        if (!form) { return; }
+        var staticBox = document.getElementById('net-static');
+        var dhcp = document.getElementById('net_mode_dhcp');
+        var iface = document.getElementById('net_interface');
+        function f(name) { return form.elements[name]; }
+        function sync() { staticBox.style.display = dhcp.checked ? 'none' : ''; }
+        document.getElementById('net_mode_static').addEventListener('change', sync);
+        dhcp.addEventListener('change', sync);
+        sync();
+        // With several interfaces, choosing one starts the form from that interface's current settings.
+        if (iface && iface.tagName === 'SELECT') {
+          iface.addEventListener('change', function () {
+            var d = JSON.parse(iface.options[iface.selectedIndex].getAttribute('data-d') || '{}');
+            ['address', 'mask', 'gateway', 'dns', 'search'].forEach(function (k) { f(k).value = d[k] || ''; });
+            (d.mode === 'dhcp' ? dhcp : document.getElementById('net_mode_static')).checked = true;
+            sync();
+          });
+        }
+        form.addEventListener('submit', function (ev) {
+          var port = location.port ? ':' + location.port : '';
+          var minutes = form.getAttribute('data-minutes');
+          var viaCurrent = (iface.getAttribute('data-active') || (iface.options ? iface.options[iface.selectedIndex].getAttribute('data-active') : '') || '')
+            .split(',').map(function (a) { return a.split('/')[0]; }).indexOf(form.getAttribute('data-connected-via')) >= 0;
+          var msg;
+          if (dhcp.checked) {
+            msg = 'Switch ' + iface.value + ' to automatic (DHCP)?\n\nThe new address comes from your DHCP server. Find it there or on the VM console, open it, sign in and press Confirm within ' + minutes + ' minutes, or the appliance goes back to its old settings.';
+          } else {
+            var mask = f('mask').value.trim() || '(no mask)';
+            msg = 'Change the IP address to ' + f('address').value.trim() + ' / ' + mask + '?\n\nThe web UI will then be at https://' + f('address').value.trim().split('/')[0] + port + '/ . Open that address, sign in and press Confirm within ' + minutes + ' minutes, or the appliance goes back to its old settings by itself.';
+            if (!f('gateway').value.trim()) { msg += '\n\nNo gateway is set: the appliance will reach only its own subnet (no updates, certificate renewals or mail).'; }
+            if (!f('dns').value.trim()) { msg += '\n\nNo DNS server is set: the appliance will not be able to look up names.'; }
+          }
+          if (viaCurrent) { msg += '\n\nYou are connected through the address that is changing, so this page will stop responding.'; }
+          if (!window.confirm(msg)) { ev.preventDefault(); }
+        });
+      })();
+      </script>
+    {% endif %}
+  {% endif %}
+</div>
+
+<h2>OS updates</h2>
 
 <div class="card">
   <h2 style="margin-top:0;">Check for updates</h2>

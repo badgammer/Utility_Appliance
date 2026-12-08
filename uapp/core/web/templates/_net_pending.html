@@ -1,0 +1,43 @@
+{# Shown on EVERY page for a signed-in user while a network change is being applied or is waiting for confirmation. #}
+<div class="flash flash-error net-pending" id="net-pending" data-state="{{ net_pending.state }}" data-left="{{ net_pending.seconds_left if net_pending.seconds_left is defined else '' }}">
+  {% if net_pending.state == 'pending' %}
+    <strong>A network change is waiting for your confirmation.</strong>
+    {% if net_pending.addresses %}The appliance now has <span class="mono">{{ net_pending.addresses|join(', ') }}</span>.{% endif %}
+    Unless you confirm it, the appliance goes back to its old network settings in <strong id="net-left" class="mono">{{ '%d:%02d' % ((net_pending.seconds_left or 0) // 60, (net_pending.seconds_left or 0) % 60) }}</strong>.
+    <span class="net-pending-actions">
+      <form method="post" action="{{ url_for('system_network_confirm') }}" style="display:inline">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button type="submit" class="btn">Confirm: keep the new settings</button>
+      </form>
+      <form method="post" action="{{ url_for('system_network_revert') }}" style="display:inline">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button type="submit" class="btn btn-secondary">Revert now</button>
+      </form>
+    </span>
+  {% else %}
+    <strong>Applying a network change&hellip;</strong> This page may stop responding for a moment. If you changed the address, open the new address and sign in there.
+  {% endif %}
+</div>
+<script>
+(function () {
+  var box = document.getElementById('net-pending');
+  if (!box) { return; }
+  var state = box.getAttribute('data-state');
+  var left = parseInt(box.getAttribute('data-left'), 10);
+  var started = Date.now();
+  var out = document.getElementById('net-left');
+  function show() {
+    if (isNaN(left) || !out) { return; }
+    var s = Math.max(0, left - Math.round((Date.now() - started) / 1000));
+    out.textContent = Math.floor(s / 60) + ':' + ('0' + (s % 60)).slice(-2);
+  }
+  setInterval(show, 500);
+  // Ask the appliance what is happening; when it changes (confirmed, reverted, now waiting), reload to show it.
+  setInterval(function () {
+    fetch('{{ url_for("system_network_status") }}', { credentials: 'same-origin', cache: 'no-store' })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (j) { if (j && j.state !== state) { location.reload(); } })
+      .catch(function () {});
+  }, 2500);
+})();
+</script>

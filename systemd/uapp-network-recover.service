@@ -1,0 +1,20 @@
+[Unit]
+Description=Utility Appliance - Undo a network change that was never confirmed (after a restart)
+# Only when a change was left unconfirmed. The marker is written by uapp-network-action.service and removed when the change is
+# confirmed or undone, so on a normal boot this unit does nothing at all.
+ConditionPathExists=/var/lib/uapp-network/pending.json
+After=NetworkManager.service
+Wants=NetworkManager.service
+
+[Service]
+Type=oneshot
+User=root
+Environment=PYTHONPATH=/opt/uapp
+Environment=UAPP_HOME=/opt/uapp
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=LC_ALL=C
+ExecStart=/opt/uapp/venv/bin/python -m uapp.core.network_action recover
+TimeoutStartSec=3min
+
+[Install]
+WantedBy=multi-user.target

@@ -97,6 +97,16 @@ same trust level as System Updates and as `sudo uappctl`. The runner therefore a
 plugin's directories contain a symbolic link, and the shared file helpers never follow links
 (`lchown`, `O_NOFOLLOW`), so a planted link cannot point root at an arbitrary file.
 
+## Changing the host name or IP address from the web UI
+
+Same pattern as above, with one difference: an IP change can lock everyone out, so it is a proposal until confirmed.
+`uapp-network-action.service` (root, oneshot, no arguments, `ExecStopPost` runs `settle`) re-validates
+`/run/uapp/network-request.json`, applies the change with `nmcli`, then waits for a confirmation written by the web account
+(`/run/uapp/network-confirm`), which can only come from someone who reached the appliance at its new address. No confirmation, an
+early revert, or any failure puts the saved settings back. The previous settings are kept in a root-only record
+(`/var/lib/uapp-network/pending.json`) so `uapp-network-recover.service` can undo an unconfirmed change after a restart. The web unit
+gains no port and no privilege; the sudoers file gains one line. See SYSTEM-NETWORK.md.
+
 ## The appliance's own web certificate
 
 `pa-acme` can get a Let's Encrypt certificate for the appliance itself (Certificates > **This appliance**: enter the

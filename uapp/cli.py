@@ -14,6 +14,7 @@ uappctl: the appliance console.
                                       runs; stop the real one first: sudo systemctl stop uapp-plugin-<id>-<service>)
     uappctl jobs list|show|cancel|retry|enqueue|status|worker   the job queue (timers and the web UI use it)
     uappctl webcert status|rollback   the appliance's own web UI certificate
+    uappctl network status|revert     a pending IP-address change from the System page (revert needs root)
     uappctl notify test | event ...   exercise the email sender
     uappctl --dry-run <anything>      print the OS commands instead of running them
 """
@@ -248,6 +249,19 @@ def _cmd_webcert(args) -> int:
         return 1
 
 
+def _cmd_network(args) -> int:
+    from uapp.core import network_action, system
+    if args.network_cmd == "status":
+        print(network_action.status_text())
+        return 0
+    if not system.simulated() and not system.is_root():
+        print("Reverting a network change needs root. Re-run with sudo.", file=sys.stderr)
+        return 2
+    ok, message = network_action.console_revert()
+    print(message, file=sys.stdout if ok else sys.stderr)
+    return 0 if ok else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="uappctl", description="Utility appliance console.")
     p.add_argument("--version", action="version", version=f"uapp {__version__}")
@@ -315,6 +329,12 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--expect-file", help="the listener must serve exactly this certificate")
     pr.add_argument("--record", action="store_true", help="remember the result for the web UI")
     w.set_defaults(fn=_cmd_webcert)
+
+    nw = sub.add_parser("network", help="A pending IP-address change from the web UI's System page")
+    nwsub = nw.add_subparsers(dest="network_cmd", required=True)
+    nwsub.add_parser("status", help="Is a change waiting for confirmation, and how long is left?")
+    nwsub.add_parser("revert", help="Undo a change that has not been confirmed yet, now (root)")
+    nw.set_defaults(fn=_cmd_network)
 
     n = sub.add_parser("notify", help="Email sender tools")
     nsub = n.add_subparsers(dest="notify_cmd", required=True)

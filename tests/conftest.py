@@ -7,7 +7,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from uapp.core import notifications, system  # noqa: E402
+from uapp.core import netcfg, notifications, system  # noqa: E402
+
+REAL_RUN_NMCLI = netcfg.run_nmcli          # the tests that exercise it replace subprocess; every other test gets the stub below
 
 _ENV_TO_CLEAR = [
     "ACME_APPLIANCE_CONFIG", "ACME_APPLIANCE_LOG", "ACME_APPLIANCE_LE_CONFIG_DIR",
@@ -40,6 +42,9 @@ def isolated_appliance(tmp_path, monkeypatch):
     monkeypatch.setenv("UAPP_UNIT_DIR", str(base / "units"))
     monkeypatch.setenv("UAPP_FAKE_SYSTEM", "1")
     monkeypatch.setenv("UAPP_UI_TLS", "0")
+    # The System page reads the network with nmcli. No test may consult the real NetworkManager of the machine it runs on; the tests
+    # for that feature install their own fake (tests/nethelp.py).
+    monkeypatch.setattr(netcfg, "run_nmcli", lambda args, timeout=6.0: (127, "", "nmcli is not installed (test environment)"))
     notifications.reset_registry()
     system.CALLS.clear()
     yield base

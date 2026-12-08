@@ -3,7 +3,7 @@ import os
 
 from flask import abort, flash, jsonify, redirect, render_template, request, session, url_for
 
-from uapp.core import auth, jobs, notifications, paths, plugin_action, plugin_manager, system_updates
+from uapp.core import auth, jobs, netcfg, network_action, notifications, paths, plugin_action, plugin_manager, system_updates
 from uapp.core.web.security import check_csrf, current_user, login_required, safe_next
 
 
@@ -336,10 +336,40 @@ def register(app):
         ok, message = _notif_result(request.form.get("action", ""), settings)
         return jsonify({"ok": ok, "message": message})
 
-    # ------------------------------------------------------------------ system updates
-    @app.route("/system")
-    @login_required
-    def system_page():
+    # ------------------------------------------------------------------ system: network, host name, updates
+    def _host_in_url() -> str:
+        """The host part of the address the browser used (no port, no brackets)."""
+        host = request.host or ""
+        if host.startswith("["):
+            return host[1:].split("]", 1)[0]
+        return host.rsplit(":", 1)[0] if host.count(":") == 1 else host
+
+    def _port_in_url() -> str:
+        host = request.host or ""
+        tail = host.rsplit(":", 1)[1] if (host.count(":") == 1 or "]:" in host) else ""
+        return tail if tail.isdigit() else ""
+
+    def _net_defaults(iface) -> dict:
+        """What the network form starts from for one interface: the settings in force now, so switching DHCP to static begins with the
+        address, gateway and DNS the appliance has right now instead of a blank."""
+        p = iface.profile
+        active = (iface.addresses[0] if iface.addresses else "")
+        cidr = (p.addresses[0] if p and p.addresses else active)
+        addr, _, prefix = cidr.partition("/")
+        return {
+            "interface": iface.name, "mode": "dhcp" if (p and p.method == "auto") else "static",
+            "address": addr, "mask": prefix,
+            "gateway": (p.gateway if p and p.gateway else iface.gateway),
+            "dns": ", ".join(p.dns if p and p.dns else iface.dns),
+            "search": ", ".join(p.search if p and p.search else iface.domains),
+        }
+
+    def _render_system(net_form: dict = None, hostname_value: str = None):
+        net = netcfg.read_state()
+        defaults = {i.name: _net_defaults(i) for i in net["interfaces"]}
+        first = net["interfaces"][0].name if net["interfaces"] else ""
+        form = net_form or defaults.get(first) or {"interface": "", "mode": "static", "address": "", "mask": "", "gateway": "", "dns": "", "search": ""}
+        status = network_action.effective_status()
         return render_template(
             "system.html",
             check_status=system_updates.get_check_status(),
@@ -347,7 +377,99 @@ def register(app):
             check_in_progress=system_updates.is_check_in_progress(),
             update_in_progress=system_updates.is_update_in_progress(),
             sudo_group=system_updates.SUDO_GROUP,
+            net=net, net_defaults=defaults, net_form=form, net_status=status,
+            net_busy=status.get("state") in ("running", "pending"),
+            hostname_value=hostname_value if hostname_value is not None else net["hostname"]["current"],
+            connected_via=_host_in_url(), confirm_minutes=network_action.CONFIRM_SECONDS // 60,
         )
+
+    @app.route("/system")
+    @login_required
+    def system_page():
+        return _render_system()
+
+    def _step_up_or_none():
+        """None when the Linux sudo-user check passes, else the message to show. The password never leaves this function."""
+        username = request.form.get("sudo_username", "")
+        password = request.form.get("sudo_password", "")
+        try:
+            system_updates.verify_step_up_credentials(username, password)
+            return None, username.strip()
+        except system_updates.StepUpAuthError as exc:
+            return str(exc), username.strip()
+        finally:
+            password = None  # noqa: F841
+
+    @app.route("/system/hostname", methods=["POST"])
+    @login_required
+    def system_hostname():
+        check_csrf()
+        raw = request.form.get("hostname", "")
+        try:
+            netcfg.parse_hostname(raw)
+        except netcfg.NetError as exc:
+            flash(str(exc), "error")
+            return _render_system(hostname_value=raw)
+        problem, username = _step_up_or_none()
+        if problem:
+            flash(problem, "error")
+            return _render_system(hostname_value=raw)
+        ok, message = network_action.request_hostname(raw, current_user(), username)
+        flash(message, "success" if ok else "error")
+        return redirect(url_for("system_page")) if ok else _render_system(hostname_value=raw)
+
+    @app.route("/system/network", methods=["POST"])
+    @login_required
+    def system_network():
+        check_csrf()
+        form = {k: request.form.get(k, "") for k in ("interface", "mode", "address", "mask", "gateway", "dns", "search")}
+        try:
+            req = netcfg.parse_network_request(form)
+        except netcfg.NetError as exc:
+            flash(str(exc), "error")
+            return _render_system(net_form=form)
+        problem, username = _step_up_or_none()
+        if problem:
+            flash(problem, "error")
+            return _render_system(net_form=form)
+        ok, message, queued = network_action.request_network(req, current_user(), username)
+        if not ok:
+            flash(message, "error")
+            return _render_system(net_form=form)
+        if queued:
+            port = _port_in_url()
+            if req.mode == "static":
+                message += f" New address: https://{req.static.address}{':' + port if port else ''}/ . Open it, sign in, and press Confirm."
+            else:
+                message += " The new address comes from your DHCP server: find it there or on the VM console, open it, sign in, and press Confirm."
+        flash(message, "success")
+        return redirect(url_for("system_page"))
+
+    @app.route("/system/network/confirm", methods=["POST"])
+    @login_required
+    def system_network_confirm():
+        check_csrf()
+        ok, message = network_action.confirm()
+        flash(message, "success" if ok else "error")
+        return redirect(url_for("system_page"))
+
+    @app.route("/system/network/revert", methods=["POST"])
+    @login_required
+    def system_network_revert():
+        check_csrf()
+        ok, message = network_action.revert()
+        flash(message, "success" if ok else "error")
+        return redirect(url_for("system_page"))
+
+    @app.route("/system/network/status.json")
+    @login_required
+    def system_network_status():
+        st = network_action.effective_status(check_unit=False)
+        body = {k: st.get(k) for k in ("state", "kind", "message", "seconds_left", "addresses", "step") if k in st}
+        body.setdefault("state", "idle")
+        resp = jsonify(body)
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
 
     @app.route("/system/check", methods=["POST"])
     @login_required
