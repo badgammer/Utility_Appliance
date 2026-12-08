@@ -534,3 +534,73 @@ def test_the_stack_trace_reaches_the_failure_history_and_the_poll_output(hv_ctx,
     cli.poll(hv_ctx, ["--only", "vm_inventory"])
     out = capsys.readouterr().out
     assert "FAILED  SA01" in out and "NamedParameterNotFound,Select-Object" in out and "detail: InvalidArgument" in out and "line 311" in out
+
+
+# ================================================================== a scan that has never worked must not look like a clean volume
+# (found on a real host: vhd_scan failed, nothing was stored, and Findings was simply empty)
+from uapp.plugins.hyperv_dashboard import cli  # noqa: E402
+
+
+def gaps(conn):
+    return {c["name"]: c["scan_gaps"] for c in queries.findings(conn)["clusters"]}
+
+
+def scan_failed(conn, target, node="SA01", msg="Argument types do not match", now=NOW):
+    ingest.record_failure(conn, node, "vhd_scan", target, now, 9, "collector", msg, False, "slow")
+
+
+def test_before_any_scan_every_volume_that_should_be_scanned_is_listed_as_a_gap(world):
+    rt, conn, cfg, ctx, mp, tmp = world
+    rt.poll_once(only={"host_state", "vm_state", "vm_inventory", "host_volumes", "host_info", "cluster_state", "storage_health"})       # everything except the scans
+    g = gaps(conn)
+    assert sorted(x["label"] for x in g["HV-CL1"]) == ["Infrastructure_1", "VMStorage03"] and all(x["why"] == "the scan has not run yet" and not x["failed"] for x in g["HV-CL1"])
+    assert [x["label"] for x in g["SA01"]] == ["SA01 D:"]                                        # D: holds the VM folder; C: has none and is not expected to be scanned
+    assert queries.findings(conn)["orphans"] == []                                               # which is exactly why an empty list could not be trusted
+
+
+def test_a_scan_that_works_clears_the_gap_and_a_failed_one_names_its_error(world):
+    rt, conn, cfg, ctx, mp, tmp = world
+    hvhelp.world(mp, tmp, **{"SA01/vhd_scan": "collector: Get-HvDashVhdScan on SA01 failed: Argument types do not match"})
+    rt.poll_once()
+    g = gaps(conn)
+    assert g["HV-CL1"] == []                                                                     # the cluster's scans worked
+    assert [(x["label"], x["failed"]) for x in g["SA01"]] == [("SA01 D:", True)]
+    assert "the last attempt failed: Get-HvDashVhdScan on SA01 failed: Argument types do not match" in g["SA01"][0]["why"]
+    hvhelp.world(mp, tmp)                                                                        # the fix arrives
+    rt.poll_once(only={"vhd_scan"})
+    assert gaps(conn)["SA01"] == []
+
+
+def test_one_good_scan_is_enough_a_later_failure_is_the_collector_alert_not_a_gap(world):
+    rt, conn, cfg, ctx, mp, tmp = world
+    rt.poll_once()
+    assert all(v == [] for v in gaps(conn).values())
+    scan_failed(conn, "standalone:sa01:D:")
+    assert gaps(conn)["SA01"] == []                                                              # it was read before; the data is there, just not refreshed
+
+
+def test_a_system_drive_with_no_vm_folder_is_not_a_gap(hv_conn):
+    ingest.apply(hv_conn, ingest.Metrics(), hvfix.host_volumes("SA01"), "SA01", T0)
+    assert gaps(hv_conn) == {"SA01": []}                                                         # no VMs known, so no folder to scan on either drive
+
+
+def test_a_local_disk_that_was_tried_and_failed_is_a_gap_even_if_no_vm_folder_is_known(hv_conn):
+    ingest.apply(hv_conn, ingest.Metrics(), hvfix.host_volumes("SA01"), "SA01", T0)
+    scan_failed(hv_conn, "standalone:sa01:D:")
+    assert [(g["label"], g["failed"]) for g in gaps(hv_conn)["SA01"]] == [("SA01 D:", True)]
+
+
+def test_a_cluster_volume_without_an_owner_or_path_is_not_expected_to_be_scanned(hv_conn):
+    ingest.apply(hv_conn, ingest.Metrics(), hvfix.cluster_state("HV01"), "HV01", T0)
+    hv_conn.execute("UPDATE csv SET owner_host_id=NULL WHERE path=?", (hvfix.VOL2,))
+    assert [g["label"] for g in gaps(hv_conn)["HV-CL1"]] == ["VMStorage03"]
+
+
+def test_the_console_findings_command_says_it_too(world, capsys):
+    rt, conn, cfg, ctx, mp, tmp = world
+    hvhelp.world(mp, tmp, **{"SA01/vhd_scan": "collector: scan broke"})
+    rt.poll_once()
+    capsys.readouterr()
+    cli.findings(ctx, [])
+    err = capsys.readouterr().err
+    assert "SA01: SA01 D: was not scanned (the last attempt failed: scan broke): an empty result for it does not mean nothing is wrong" in err

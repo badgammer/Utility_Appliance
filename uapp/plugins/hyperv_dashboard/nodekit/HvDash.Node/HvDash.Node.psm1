@@ -412,7 +412,9 @@ function Get-HvDashVhdScan {
     $t0 = Get-Date
     $diskExt  = '.vhd','.vhdx','.avhd','.avhdx'
     $otherExt = '.rct','.mrt','.vmrs','.vmgs'
-    $files = New-Object System.Collections.Generic.List[object]
+    # [List[object]]::new(), NOT New-Object: wrapping a list made by New-Object in @(...) throws 'Argument types do not match' on some PowerShell builds
+    # (PowerShell issue 27558), found on a real host. Take the array with .ToArray() below, never @($files).
+    $files = [System.Collections.Generic.List[object]]::new()
     $roots = if ($PSCmdlet.ParameterSetName -eq 'Folder') { $Folder } else { $CsvPath }
     foreach ($root in $roots) {
         if (-not (Test-Path -LiteralPath $root)) { continue }
@@ -451,7 +453,7 @@ function Get-HvDashVhdScan {
                 $files.Add([pscustomobject]$item)
             }
     }
-    Out-HvDashResult (New-Envelope 'vhd_scan' @($files) $t0) $Json.IsPresent
+    Out-HvDashResult (New-Envelope 'vhd_scan' $files.ToArray() $t0) $Json.IsPresent
 }
 
 Export-ModuleMember -Function Get-HvDashHostState, Get-HvDashVmState, Get-HvDashClusterState,

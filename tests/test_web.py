@@ -188,6 +188,31 @@ def test_logs_pages_and_source_whitelist(make_client):
     assert c.get("/logs?n=99999999").status_code == 200       # clamped, not an error
 
 
+def test_the_home_page_has_no_log_window_but_the_logs_page_is_still_one_click_away(make_client):
+    """The dashboard used to carry a "Recent appliance log activity" box. It was removed on request; the Logs page (top menu) is unchanged."""
+    os.makedirs(paths.log_dir(), exist_ok=True)
+    open(paths.core_log(), "w").write("a unique core log line\n")
+    app, c = make_client()
+    home = c.get("/").data.decode()
+    assert c.get("/").status_code == 200
+    assert "Recent appliance log activity" not in home and 'class="log-box"' not in home and "a unique core log line" not in home
+    assert "no log entries yet" not in home
+    assert f'href="{"/logs"}"' in home                                                   # the menu still links to the Logs page
+    assert "a unique core log line" in c.get("/logs").data.decode()                       # and that page still shows the log
+
+
+def test_the_home_page_does_not_read_the_log_file_at_all(make_client, monkeypatch):
+    """With the box gone there is no reason to read the log on every dashboard load."""
+    from uapp.core.web import views
+    calls = []
+    real = views.tail_file
+    monkeypatch.setattr(views, "tail_file", lambda *a, **k: (calls.append(a), real(*a, **k))[1])
+    app, c = make_client()
+    assert c.get("/").status_code == 200 and calls == []
+    c.get("/logs")
+    assert len(calls) == 1                                                               # the Logs page still does
+
+
 # ------------------------------------------------------------------ notifications
 
 def test_notifications_page_lists_events_of_enabled_plugins_only(make_client):

@@ -711,3 +711,27 @@ def test_the_prefilled_address_ends_up_in_the_downloaded_script(ui):
     _dns, ip = installer_form_values(ui)
     r = ui.get(f"{BASE}/installer.ps1?mode=local&https=1&ip={ip}&allow_from=10.0.0.9")
     assert b"IPAddress = '172.18.0.19'" in r.data and b"creates a self-signed certificate for: 172.18.0.19" in r.data
+
+
+# ------------------------------------------------------------------ a scan that never worked must not read as a clean volume
+@pytest.fixture
+def findings_ui(ui, conn):
+    cfg = hvhelp.configure(ui.ctx, nodes=["SA01"], finding_hours=0)
+    hvhelp.world(ui.mp, ui.tmp, **{"SA01/vhd_scan": "collector: Get-HvDashVhdScan on SA01 failed: Argument types do not match"})
+    hvhelp.runtime(ui.ctx, conn, cfg).poll_once()
+    return ui
+
+
+def test_the_findings_page_says_the_list_cannot_be_trusted_and_why(findings_ui):
+    html = findings_ui.get(BASE + "/findings").data.decode()
+    assert "have not been read successfully, so an empty list below does not mean nothing is wrong" in html
+    assert "SA01 D:: the last attempt failed: Get-HvDashVhdScan on SA01 failed: Argument types do not match" in html and BASE + "/collectors" in html
+
+
+def test_a_clean_scan_shows_no_notice(ui, conn):
+    cfg = hvhelp.configure(ui.ctx, nodes=["SA01"], finding_hours=0)
+    hvhelp.runtime(ui.ctx, conn, cfg).poll_once()
+    html = ui.get(BASE + "/findings").data.decode()
+    assert "have not been read successfully" not in html and "old-test.vhdx" in html
+
+

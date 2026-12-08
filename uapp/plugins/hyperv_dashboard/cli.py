@@ -187,6 +187,8 @@ def findings(ctx, argv: list) -> int:
     for c in f["clusters"]:
         if not c["complete"]:
             print(f"# {c['name']}: findings withheld, {c['why']}", file=sys.stderr)
+        for g in c.get("scan_gaps", []):
+            print(f"# {c['name']}: {g['label']} was not scanned ({g['why']}): an empty result for it does not mean nothing is wrong", file=sys.stderr)
     print("kind\tvolume\tsize\tmodified\tpath")
     for key, kind in (("orphans", "orphan-disk"), ("cbt", "orphan-cbt")):
         for r in f[key]:

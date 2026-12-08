@@ -1,6 +1,6 @@
 id: hyperv-dashboard
 name: Hyper-V Dashboard
-version: 1.2.2
+version: 1.2.3
 api_version: 1
 description: >
   A read-only dashboard for Hyper-V hosts, failover clusters, Storage Spaces Direct and single hosts in a workgroup: host and VM

@@ -160,7 +160,7 @@ def test_the_bracket_checker_itself_catches_what_it_is_for():
 
 
 def test_the_module_version_moved_with_the_contract_and_the_installer_reads_it():
-    assert "ModuleVersion     = '0.3.2'" in PSD1
+    assert "ModuleVersion     = '0.3.3'" in PSD1
     assert "Import-PowerShellDataFile" in read("Install-HvDashNode.ps1") and "RunAsAdministrator" in read("Install-HvDashNode.ps1")
 
 
@@ -590,5 +590,44 @@ def test_the_guides_document_the_restricted_command_rule_and_the_new_installer_b
     for needle in ("Running it again is safe", "-ReplaceHttpsListener", "-SkipSelfTest", "CommandNotFoundException", "ModulesToImport", "(Import-PowerShellDataFile $f).ModulesToImport",
                    "### 8. If one collector fails", "### 9. Check the lockdown"):
         assert needle in GUIDE, needle
-    for needle in ("tests the finished endpoint from the host", "loads the modules the collectors need", "replaces its own stale HTTPS certificate"):
+    for needle in ("Argument types do not match", "issue 27558", "A scan that has never worked is not a clean volume", "0.3.3",
+                   "tests the finished endpoint from the host", "loads the modules the collectors need", "replaces its own stale HTTPS certificate"):
         assert needle in docs, needle
+
+
+# ------------------------------------------------------------------ typed lists: a real failure (vhd_scan, 'Argument types do not match')
+def list_hazards(code):
+    """Lines that build a generic list with New-Object, or wrap a list variable in @( ). Both are what failed on a real host:
+    @($list) throws 'Argument types do not match' when $list came from New-Object System.Collections.Generic.List[...] (PowerShell issue 27558)."""
+    found = []
+    for line in code.splitlines():
+        if re.search(r"New-Object\s+(?:-TypeName\s+)?\[?System\.Collections\.Generic\.\w+", line, re.I):
+            found.append(("New-Object of a generic collection", line.strip()))
+    lists = set(re.findall(r"\$(\w+)\s*=\s*\[System\.Collections\.Generic\.\w+\[[^\]]+\]\]::new\(", code))
+    for name in lists:
+        for line in code.splitlines():
+            if re.search(r"@\(\s*\$" + name + r"\s*\)", line):
+                found.append((f"@( ) around the list ${name}", line.strip()))
+    return found
+
+
+def test_the_module_builds_its_lists_with_new_and_converts_them_with_toarray():
+    assert list_hazards(code_of(PSM1)) == []
+    assert "$files = [System.Collections.Generic.List[object]]::new()" in PSM1
+    assert "(New-Envelope 'vhd_scan' $files.ToArray() $t0)" in PSM1 and "@($files)" not in code_of(PSM1)
+
+
+def test_the_list_check_catches_each_form_of_the_bug_and_leaves_ordinary_code_alone():
+    for bad in ("$files = New-Object System.Collections.Generic.List[object]", "$x = New-Object -TypeName System.Collections.Generic.List[string]",
+                "$l = [System.Collections.Generic.List[object]]::new()\n$r = @($l)", "$l = [System.Collections.Generic.List[int]]::new()\nf @( $l )"):
+        assert list_hazards(code_of(bad)), bad
+    for fine in ("$files = [System.Collections.Generic.List[object]]::new()\n$r = $files.ToArray()", "$a = @(Get-VM)", "$o = New-Object psobject", "$files.Add($x)",
+                 "# New-Object System.Collections.Generic.List[object]", "$s = 'New-Object System.Collections.Generic.List[object]'"):
+        assert list_hazards(code_of(fine)) == [], fine
+
+
+def test_the_empty_scan_is_the_case_that_must_work_and_the_module_returns_an_array_for_it():
+    """An empty list is where the original construction failed on the host. ToArray() on an empty list is an empty array, which serialises as []."""
+    scan = re.search(r"function Get-HvDashVhdScan \{(.*?)\n\}\n", PSM1, re.S).group(1)
+    assert scan.index("[System.Collections.Generic.List[object]]::new()") < scan.index("foreach ($root in $roots)") < scan.index("$files.ToArray()")
+    assert "ConvertTo-Json -InputObject $Envelope -Depth 8 -Compress" in PSM1                  # an empty array stays [] (InputObject, not the pipeline)

@@ -195,7 +195,7 @@ def test_what_each_setting_becomes():
 
 def test_the_header_says_what_the_script_will_do_in_plain_english():
     t = text_of(make(LOCAL))
-    assert "A single host in a workgroup" in t and "self-signed certificate for: hv01, 10.0.0.5" in t and "only accepts 10.0.0.9" in t and "plugin 1.1.0, node module 0.3.2" in t
+    assert "A single host in a workgroup" in t and "self-signed certificate for: hv01, 10.0.0.5" in t and "only accepts 10.0.0.9" in t and "plugin 1.1.0, node module 0.3.3" in t
     assert "accepts any address" in text_of(make({"mode": "local", "https": "1"}))
     assert "A host in a domain" in text_of(make(DOMAIN)) and "CORP\\svc-hvdash-run$" in text_of(make(DOMAIN))
     assert "-WhatIf" in t and "Unblock-File" in t and "Nothing secret is in this file" in t
@@ -320,7 +320,7 @@ def test_no_secret_or_machine_specific_value_is_ever_in_the_script():
 
 
 def test_the_module_version_is_read_from_the_kit_not_hardcoded():
-    assert I.module_version() == "0.3.2" and "node module 0.3.2" in text_of(make(LOCAL))
+    assert I.module_version() == "0.3.3" and "node module 0.3.3" in text_of(make(LOCAL))
 
 
 def test_the_new_switches_are_passed_on_to_the_real_installer_in_workgroup_mode_only():

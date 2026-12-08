@@ -43,10 +43,4 @@
   {% endif %}
 </div>
 {% endif %}
-
-<div class="card">
-  <h2 style="margin-top:0;">Recent appliance log activity</h2>
-  <div class="log-box">{% for line in last_lines %}{{ line }}{% else %}(no log entries yet){% endfor %}</div>
-  <p style="margin-top:10px;"><a href="{{ url_for('logs') }}">View logs &rarr;</a></p>
-</div>
 {% endblock %}

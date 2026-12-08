@@ -41,7 +41,7 @@ Phase 5 does not depend on phase 4.
 ## What this repository does and does not give you yet
 
 Phase 0 proves the plugin contract on code that already worked in production. Everything that was
-testable without a real appliance is covered by the test suite (`pytest`, 1567 tests; one ICMP test is
+testable without a real appliance is covered by the test suite (`pytest`, 1581 tests; one ICMP test is
 skipped on a host that forbids unprivileged ICMP). Things that
 **have not been run** and need a first pass on a real host:
 

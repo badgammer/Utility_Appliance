@@ -139,7 +139,7 @@ def register(app):
         return render_template(
             "dashboard.html", cards=cards, load_errors=app.config["PLUGIN_LOAD_ERRORS"],
             state_problem=plugin_manager.state_problem(),
-            any_available=bool(plugin_manager.discover()), last_lines=tail_file(paths.core_log(), 20),
+            any_available=bool(plugin_manager.discover()),
         )
 
     # ------------------------------------------------------------------ plugins

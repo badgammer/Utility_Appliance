@@ -3,7 +3,8 @@ Read-side SQL for the pages, the console commands and the alert rules. Nothing h
 
 Every function takes an open connection and returns plain dicts, so the templates and the tests see the same thing.
 """
-from uapp.plugins.hyperv_dashboard.model import csv_label, is_address, short_name
+from uapp.plugins.hyperv_dashboard import localscan
+from uapp.plugins.hyperv_dashboard.model import csv_label, folder_drive, is_address, short_name
 
 PER_PAGE = 100
 VM_SORTS = {"name": "lower(v.name)", "host": "lower(h.name), lower(v.name)", "state": "v.state, lower(v.name)",
@@ -42,6 +43,34 @@ def coverage(conn, cluster_id: str) -> tuple:
     if waiting:
         return False, f"waiting for the first VM inventory from {', '.join(waiting)}"
     return True, ""
+
+
+def scan_gaps(conn, cluster_id: str) -> list:
+    """Volumes of this cluster whose disk files should be scanned but never have been, successfully: [{'label', 'why'}].
+
+    A scan that has never worked looks exactly like a volume with nothing wrong (no files, so no orphans and no leftover chains), so the page
+    would read as clean. This says otherwise, with the reason when there is one. A volume is expected to be scanned when it is a cluster volume
+    with an owner, or a host's own disk with a folder its VMs live in (or one that has already been tried). A host's system drive with no VM
+    folder on it is not expected to be scanned and is not a gap."""
+    out = []
+    for c in conn.execute("SELECT csv_id, name, path, owner_host_id, backing_type FROM csv WHERE cluster_id=? ORDER BY lower(name)", (cluster_id,)).fetchall():
+        stat = conn.execute("SELECT SUM(ok_count) AS ok, MAX(fail_count) AS fails, "
+                            "(SELECT last_error FROM collector_stat WHERE collector='vhd_scan' AND target=? AND last_error IS NOT NULL ORDER BY last_start DESC LIMIT 1) AS err "
+                            "FROM collector_stat WHERE collector='vhd_scan' AND target=?", (c["csv_id"], c["csv_id"])).fetchone()
+        tried = stat["ok"] is not None
+        if tried and stat["ok"]:
+            continue                                                  # scanned successfully at least once
+        if c["backing_type"] == "local":
+            drive = (c["name"] or "").upper()
+            expected = tried or any(folder_drive(f) == drive for f in localscan.suggest(conn, c["owner_host_id"]))
+        else:
+            expected = bool(c["path"]) and bool(c["owner_host_id"])
+        if not expected:
+            continue
+        label = csv_name({**dict(c), "owner_name": (conn.execute("SELECT name FROM host WHERE host_id=?", (c["owner_host_id"],)).fetchone() or {"name": None})["name"]})
+        why = (f"the last attempt failed: {stat['err']}" if tried and stat["err"] else "the scan has not run yet")
+        out.append({"label": label, "why": why, "failed": bool(tried and stat["err"])})
+    return out
 
 
 def unlisted_hosts(conn) -> list:
@@ -250,7 +279,7 @@ def findings(conn) -> dict:
     out = {"clusters": [], "hidden": [], "orphans": [], "cbt": [], "split": [], "unreadable": []}
     for c in conn.execute("SELECT cluster_id, name FROM cluster ORDER BY is_clustered DESC, lower(name)").fetchall():
         ok, why = coverage(conn, c["cluster_id"])
-        out["clusters"].append({"cluster_id": c["cluster_id"], "name": c["name"], "complete": ok, "why": why})
+        out["clusters"].append({"cluster_id": c["cluster_id"], "name": c["name"], "complete": ok, "why": why, "scan_gaps": scan_gaps(conn, c["cluster_id"])})
     good = {c["cluster_id"] for c in out["clusters"] if c["complete"]}
     for r in _rows(conn.execute("SELECT h.vm_id, h.name, h.diff_files, v.cluster_id, v.checkpoint_count FROM v_hidden_chain h JOIN vm v ON v.vm_id=h.vm_id "
                                 "WHERE v.removed_at IS NULL ORDER BY lower(h.name)")):
