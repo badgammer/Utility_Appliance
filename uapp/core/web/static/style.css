@@ -91,3 +91,8 @@ a.btn, a.btn:link, a.btn:visited { text-decoration: none; }
 .filters { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 12px 0; }
 .filters select { width: auto; }
 .output-box { min-height: 120px; }
+
+/* The System page's host name: large and first on its card, so it is seen before the form below it. */
+.current-name { margin: 0 0 14px; padding: 12px 14px; background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; }
+.current-name .mono-name { font-family: Consolas, Menlo, monospace; font-size: 26px; word-break: break-all; }
+.current-name-note { margin-top: 6px; font-size: 13px; color: var(--muted); }

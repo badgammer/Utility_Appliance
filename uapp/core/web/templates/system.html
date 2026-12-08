@@ -7,9 +7,21 @@
 {# ------------------------------------------------------------------ host name #}
 <div class="card" id="hostname-card">
   <h2 style="margin-top:0;">Host name</h2>
+  {# The name in force, large and first, so it is the first thing on the card. Unlike the input below, it does not change as you type. #}
+  <div class="current-name" id="current-hostname">
+    <div class="stat-label">Current host name</div>
+    <div class="stat-value mono-name" id="current-hostname-value">{{ net.hostname.current or '(unknown)' }}</div>
+    {% if net.hostname.static and net.hostname.static != net.hostname.current %}
+      <div class="current-name-note">
+        <span class="badge badge-warn">restart pending</span>
+        Configured as <span class="mono">{{ net.hostname.static }}</span>; the running name is still <span class="mono">{{ net.hostname.current }}</span> and follows at the next restart.
+      </div>
+    {% elif not net.hostname.static %}
+      <div class="current-name-note muted">No permanent name is configured (<span class="mono">/etc/hostname</span> is empty), so the name above is the one the system chose at boot.</div>
+    {% endif %}
+  </div>
   <p class="helptext">
-    The appliance's name on the network. It is now <span class="mono">{{ net.hostname.current }}</span>{% if net.hostname.static and net.hostname.static != net.hostname.current %}
-    (configured: <span class="mono">{{ net.hostname.static }}</span>){% endif %}.
+    The appliance's name on the network.
     Letters, digits and hyphens, with parts separated by dots, up to 64 characters in all; capitals are turned into lower case.
     The change takes effect at once and needs no restart. It does <strong>not</strong> update DNS records, monitoring entries, or the web UI's own
     self-signed certificate (which keeps the name it was made for; a certificate issued through the Let's Encrypt feature is unaffected).

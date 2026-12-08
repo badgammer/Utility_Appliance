@@ -440,3 +440,76 @@ def test_end_to_end_reverted_by_the_user_from_the_banner(c, systemd, monkeypatch
     post(c, "/system/network/revert")
     result["thread"].join(10)
     assert result["rc"] == 1 and host.profile == host.original and na.get_status()["state"] == "reverted" and "You asked to revert" in na.get_status()["message"]
+
+
+# ================================================================== the current host name is prominent (it was easy to miss inside a paragraph)
+def hostnames(monkeypatch, current="uapp-lab", static="uapp-lab"):
+    monkeypatch.setattr(netcfg, "current_hostnames", lambda: {"current": current, "static": static})
+
+
+def current_block(html):
+    return re.search(r'<div class="current-name" id="current-hostname">(.*?)</div>\s*(?:<div class="current-name-note|<p class="helptext">)', html, re.S)
+
+
+def test_the_current_host_name_is_the_first_thing_on_the_card_in_large_type(c, monkeypatch):
+    hostnames(monkeypatch, "uapp-lab", "uapp-lab")
+    p = page(c)
+    card = p[p.index('id="hostname-card"'):p.index('id="network-card"')]
+    assert re.search(r'<h2[^>]*>Host name</h2>\s*(?:\{#.*?#\}\s*)?<div class="current-name" id="current-hostname">', card, re.S)          # directly under the heading
+    assert 'class="stat-label">Current host name</div>' in card and re.search(r'<div class="stat-value mono-name" id="current-hostname-value">uapp-lab</div>', card)
+    assert card.index("Current host name") < card.index("The appliance's name on the network") < card.index('id="hostname-form"')     # before the explanation and the form
+    assert ".current-name" in open(os.path.join(os.path.dirname(netcfg.__file__), "web", "static", "style.css")).read()
+    assert "It is now" not in card                                                      # the old buried sentence is gone, so the name is not shown twice in prose
+    assert "restart pending" not in card and "No permanent name" not in card            # nothing alarming when the two names agree
+
+
+def test_the_current_name_is_not_the_text_in_the_input_so_it_stays_visible_while_you_type(c, monkeypatch):
+    hostnames(monkeypatch, "uapp-lab", "uapp-lab")
+    r = post(c, "/system/hostname", hostname="my_bad_name", sudo_username="cody", sudo_password="right")      # rejected: the box keeps what was typed
+    p = r.data.decode()
+    assert r.status_code == 200 and 'name="hostname" value="my_bad_name"' in p
+    assert re.search(r'id="current-hostname-value">uapp-lab</div>', p)                  # but the large name still says what the appliance is called now
+    r = post(c, "/system/hostname", hostname="valid-name", sudo_username="cody", sudo_password="wrong-password")
+    assert 'name="hostname" value="valid-name"' in r.data.decode() and 'id="current-hostname-value">uapp-lab</div>' in r.data.decode()
+
+
+def test_when_the_configured_name_differs_from_the_running_one_both_are_shown_with_a_restart_note(c, monkeypatch):
+    hostnames(monkeypatch, current="uapp-old", static="uapp-new")
+    p = page(c)
+    assert 'id="current-hostname-value">uapp-old</div>' in p                           # "current" is what is running
+    block = re.sub(r"\s+", " ", p[p.index('id="current-hostname"'):p.index("The appliance's name on the network")])
+    assert "restart pending" in block and "Configured as <span class=\"mono\">uapp-new</span>" in block and "the running name is still <span class=\"mono\">uapp-old</span>" in block
+    assert "follows at the next restart" in block
+
+
+def test_an_empty_etc_hostname_is_explained_not_hidden(c, monkeypatch):
+    hostnames(monkeypatch, current="localhost", static="")
+    p = re.sub(r"\s+", " ", page(c))
+    assert 'id="current-hostname-value">localhost</div>' in p and "No permanent name is configured" in p and "/etc/hostname" in p and "restart pending" not in p
+
+
+def test_an_unknown_name_never_renders_a_blank_heading(c, monkeypatch):
+    hostnames(monkeypatch, current="", static="")
+    assert 'id="current-hostname-value">(unknown)</div>' in page(c)
+
+
+def test_a_name_with_markup_in_it_is_escaped(c, monkeypatch):
+    hostnames(monkeypatch, current="<img src=x onerror=alert(1)>", static="<b>x</b>")
+    p = page(c)
+    assert "<img src=x" not in p and "<b>x</b>" not in p and "&lt;img src=x" in p
+
+
+def test_after_a_successful_change_the_page_shows_the_new_name_once_the_system_reports_it(c, monkeypatch):
+    hostnames(monkeypatch, "uapp-lab", "uapp-lab")
+    assert post(c, "/system/hostname", hostname="uapp-two", sudo_username="cody", sudo_password="right").status_code == 302
+    set_status(state="ok", kind="hostname", message="The host name is now uapp-two.", finished_at="2026-12-08T10:00:00Z")
+    hostnames(monkeypatch, "uapp-two", "uapp-two")                                       # what the system reports once the root unit has run
+    p = page(c)
+    assert 'id="current-hostname-value">uapp-two</div>' in p and "The host name is now uapp-two." in p and "uapp-lab" not in p.split('id="network-card"')[0].split("current-hostname-value")[1][:40]
+
+
+def test_the_name_is_prominent_while_a_network_change_hides_the_forms(c, monkeypatch):
+    hostnames(monkeypatch, "uapp-lab", "uapp-lab")
+    pending()
+    p = page(c)
+    assert 'id="hostname-form"' not in p and 'id="current-hostname-value">uapp-lab</div>' in p      # the name is information, not an action: it stays
